@@ -32,9 +32,17 @@ locally, and serves your mailbox as an ordinary IMAP/SMTP server on `127.0.0.1`.
 git clone https://github.com/zer0bav/thunderbridge && cd thunderbridge
 cargo build --release
 
-./target/release/thunderbridge auth <proton-username>          # once: prints your bridge password
-./target/release/thunderbridge trust-thunderbird               # once: trust the local TLS cert
-./target/release/thunderbridge serve --tls                     # run the bridge (every saved account)
+./target/release/thunderbridge setup <proton-username>
+```
+
+`setup` logs in (and prints your bridge password), trusts the local TLS certificate in
+Thunderbird, and installs a login service, on Linux, macOS and Windows. The same steps
+one by one:
+
+```sh
+thunderbridge auth <proton-username>   # once: prints your bridge password
+thunderbridge trust                    # once: trust the local TLS cert
+thunderbridge serve --tls              # run the bridge (every saved account)
 ```
 
 Then add the account to your mail client:
@@ -97,7 +105,8 @@ wall, and at people who want a small, auditable Rust codebase.
 | Send mail (Proton recipients and external recipients)       | ✅ |
 | Self-signed TLS ports; one-step Thunderbird trust           | ✅ |
 | `demo` mode: try any mail client without a Proton account   | ✅ |
-| systemd user service                                        | ✅ |
+| Start at login: systemd (Linux), launchd (macOS), Task Scheduler (Windows) | ✅ |
+| Certificate trust: NSS (Linux), Keychain (macOS), cert store (Windows)      | ✅ |
 | Real IDLE push for new mail                                 | ✅ |
 | Delete (EXPUNGE), MOVE/COPY, `\Flagged` ↔ Starred           | ✅ |
 | APPEND (Drafts, no duplicate Sent copies)                   | ✅ |
@@ -105,7 +114,6 @@ wall, and at people who want a small, auditable Rust codebase.
 | Attachments (receive and send), exact BODYSTRUCTURE         | ✅ |
 | STARTTLS; SMTP SIZE / 8BITMIME                              | ✅ |
 | Several accounts in one bridge                              | ✅ |
-| macOS and Windows (service + certificate trust)             | 🚧 |
 | Prebuilt binaries, AUR, Docker, crates.io                   | 🚧 |
 
 See the [roadmap](#roadmap) and the issues labelled
@@ -122,24 +130,29 @@ thunderbridge serve [user...] [--tls]  Run IMAP + SMTP (plain 1143/1025, TLS 199
                                        no user: every saved session
 thunderbridge imap / smtp [user...]    Run a single server
 thunderbridge demo [--tls]             Run against an in-memory demo mailbox
-thunderbridge install-service [user...] [--tls]  Install a systemd user service
-thunderbridge trust-thunderbird        Trust the TLS cert in every Thunderbird profile
+thunderbridge setup [user]             Log in, trust the cert, start at login
+thunderbridge install-service [user...] [--tls] [--dry-run]  Start the bridge at login
+thunderbridge trust [--dry-run]        Trust the TLS cert in every Thunderbird profile
 thunderbridge export-cert [--out f]    Write the TLS cert as PEM for other clients
 ```
 
 `./run.sh auth <user>` and `./run.sh <user>` wrap the build and the two common commands.
 
-### Run at login (systemd)
+### Run at login
 
 ```sh
-thunderbridge install-service --tls        # serves every saved account
-systemctl --user daemon-reload
-systemctl --user enable --now thunderbridge
-journalctl --user -u thunderbridge -f      # logs
+thunderbridge install-service --tls --dry-run   # show what it would do
+thunderbridge install-service --tls             # serves every saved account
 ```
 
+| OS      | What it installs | Logs / control |
+|---------|------------------|----------------|
+| Linux   | systemd user service `thunderbridge`, enabled and started | `journalctl --user -u thunderbridge -f` |
+| macOS   | launchd agent `io.github.zer0bav.thunderbridge` | `~/Library/Logs/thunderbridge.log` |
+| Windows | scheduled task `thunderbridge`, at logon | `schtasks /Query /TN thunderbridge` |
+
 The service runs the binary you installed it from. After you rebuild, copy the new binary
-over the old one and run `systemctl --user restart thunderbridge`.
+over the old one and restart the service (Linux: `systemctl --user restart thunderbridge`).
 
 ## FAQ
 
@@ -162,7 +175,7 @@ Treat it like a password.
 
 **"Can't find a server" in Thunderbird?**
 Thunderbird's setup wizard silently rejects self-signed certificates. Quit Thunderbird,
-run `thunderbridge trust-thunderbird`, then try again.
+run `thunderbridge trust`, then try again.
 
 **Only the Inbox shows up.**
 Thunderbird subscribes to `INBOX` only. Right-click the account → **Subscribe…** and tick
@@ -185,7 +198,7 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md).
 - [x] Server-side SEARCH
 - [x] Attachments, STARTTLS, several accounts in one bridge
 - [x] A `demo` mode with a fake mailbox, for trying the bridge without an account
-- [ ] macOS (launchd, Keychain) and Windows (Task Scheduler, cert store) support
+- [x] macOS (launchd, Keychain) and Windows (Task Scheduler, cert store) support
 - [ ] Prebuilt binaries, Homebrew, AUR, Docker image, `cargo install`
 
 ## Contributing

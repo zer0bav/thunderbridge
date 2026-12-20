@@ -29,7 +29,8 @@
 
 | Module            | Responsibility |
 |-------------------|----------------|
-| `main.rs`         | CLI (clap): `auth`, `status`, `logout`, `imap`, `smtp`, `serve`, `demo`, `install-service`, `trust-thunderbird`, `export-cert`. Creates one backend and runs every listener on it. |
+| `main.rs`         | CLI (clap): `auth`, `status`, `logout`, `imap`, `smtp`, `serve`, `demo`, `setup`, `install-service`, `trust`, `export-cert`. Creates one backend and runs every listener on it. |
+| `platform/`       | Per-OS login service (systemd, launchd, Task Scheduler) and certificate trust (NSS, Keychain, Windows cert store). Each is built as a `Plan` of files and commands, which `--dry-run` prints. Every OS's builders compile and are tested on every OS. |
 | `backend/`        | The `Backend`/`Account` traits the IMAP and SMTP servers use. `backend/proton.rs` wraps one shared Proton session per process; `backend/memory.rs` is the in-memory mailbox behind `demo` and the tests. |
 | `session.rs`      | Opens a stored session: refresh access token, load key-salts, unlock the PGP keyring. Shared by the IMAP and SMTP servers. |
 | `store.rs`        | On-disk session store. Session data is serialized to JSON and sealed with XChaCha20-Poly1305; the random key is handed to the user as the *bridge password* and never stored. |

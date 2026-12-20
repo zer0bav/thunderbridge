@@ -36,14 +36,20 @@ trust the certificate *before* adding the account:
 
 ```sh
 # quit Thunderbird completely first, then:
-thunderbridge trust-thunderbird
+thunderbridge trust             # add --dry-run to see what it would do
 ```
 
-This imports the bridge's self-signed certificate into every Thunderbird profile's NSS
-store (`cert9.db`) with CA + peer SSL trust, so the TLS ports validate cleanly. The
-certificate covers `localhost` and `127.0.0.1` and is stable across restarts, so you only
-do this once (re-run it if you ever delete the cert or add a new profile). Requires the
-NSS `certutil` tool (Arch: `nss`, Debian/Ubuntu: `libnss3-tools`, Fedora: `nss-tools`).
+The certificate covers `localhost` and `127.0.0.1` and is stable across restarts, so you
+only do this once (re-run it if you ever delete the cert or add a new profile).
+
+- **Linux:** imports the certificate into every Thunderbird profile's NSS store
+  (`cert9.db`) with CA + peer SSL trust. Requires the NSS `certutil` tool (Arch: `nss`,
+  Debian/Ubuntu: `libnss3-tools`, Fedora: `nss-tools`).
+- **macOS:** adds the certificate to your login keychain as trusted for SSL (macOS asks
+  for your password), and sets `security.enterprise_roots.enabled` in each profile's
+  `user.js` so Thunderbird reads the keychain.
+- **Windows:** adds the certificate to your user's Trusted Root store (Windows asks you to
+  confirm), and sets `security.enterprise_roots.enabled` in each profile's `user.js`.
 
 Now start Thunderbird and run the connection test — it succeeds without a warning.
 
