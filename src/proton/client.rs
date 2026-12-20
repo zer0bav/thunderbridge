@@ -176,6 +176,49 @@ impl Client {
         self.send_auth(rb, None).await
     }
 
+    /// GETs a binary resource (an attachment's data packet), with the same token refresh
+    /// as the JSON calls. Errors still come back as a JSON envelope.
+    pub async fn get_bytes(&self, path: &str) -> Result<Vec<u8>, ApiError> {
+        let url = format!("{}{}", self.base, path);
+        for attempt in 0..2u32 {
+            let used_token = self.auth.lock().unwrap().access_token.clone();
+            let resp = self.decorate(self.http.get(&url), None).send().await?;
+            let ok = resp.status().is_success();
+            let json = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with("application/json"));
+            let body = resp.bytes().await?;
+            if ok && !json {
+                return Ok(body.to_vec());
+            }
+            let value: Value = serde_json::from_slice(&body).map_err(|e| {
+                ApiError::Other(format!(
+                    "invalid response: {e}; body={}",
+                    truncate(&String::from_utf8_lossy(&body))
+                ))
+            })?;
+            match value.get("Code").and_then(Value::as_i64) {
+                Some(401) if attempt == 0 && self.has_refresh() => {
+                    self.refresh_access_token(used_token).await?;
+                }
+                Some(c) => {
+                    let message = value
+                        .get("Error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown error")
+                        .to_string();
+                    return Err(ApiError::Api { code: c, message });
+                }
+                None => return Err(ApiError::Other("unexpected JSON response".to_string())),
+            }
+        }
+        Err(ApiError::Other(
+            "authentication retry exhausted (token still rejected after refresh)".to_string(),
+        ))
+    }
+
     /// POSTs a multipart form. `form` is called once per attempt, because a multipart body
     /// cannot be cloned for the auth retry.
     pub async fn post_multipart<T: DeserializeOwned>(

@@ -30,6 +30,17 @@ All notable changes to this project are documented here. The format follows
   the message itself.
 - Literals in every command, UNSELECT, SUBSCRIBE/UNSUBSCRIBE, `LIST "" ""`, and folder
   names in modified UTF-7.
+- Attachments, both ways. Fetched messages are rebuilt as `multipart/mixed` with every
+  attachment (inline images keep their `Content-ID`), so BODYSTRUCTURE, `BODY[n]` and
+  RFC822.SIZE are exact. Attachments of sent messages and drafts are encrypted, signed and
+  uploaded, and their keys go to each recipient. A 64 MiB cache keeps recently built
+  messages, so a client's several FETCHes download a message once.
+- STARTTLS on the plaintext IMAP and SMTP ports when `--tls` loads a certificate.
+- SMTP `SIZE` (25 MiB), `8BITMIME`, `ENHANCEDSTATUSCODES` and `PIPELINING`. 8-bit message
+  bodies pass through unchanged.
+- Several accounts in one bridge: `serve`, `imap` and `smtp` take any number of usernames
+  and, with none, serve every saved session. The bridge password picks the account, and
+  each account keeps its own UID map (`uidmap-<user>.json`).
 - `CONTRIBUTING.md`, `SECURITY.md`, issue and pull request templates.
 
 ### Fixed
@@ -55,6 +66,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 - IMAP command lines are only logged with `THUNDERBRIDGE_DEBUG=1`.
+- `install-service` takes optional usernames; without them the service serves every saved
+  session. Serving a single account carries over the old `uidmap.json`, so the mail client
+  keeps its cache.
+- SMTP asks for AUTH before MAIL, a recipient before DATA, and rejects an empty `RCPT TO:<>`.
+- Recipients that are only in the SMTP envelope (Bcc) are recorded as Bcc on the sent
+  message.
+- A plain text message is stored as plain text (it was turned into HTML).
 - A FETCH of a message that cannot be downloaded answers `NO` instead of a placeholder
   body, so the client retries later rather than caching the placeholder.
 - `imap` and `smtp` take the same listener flags as `serve` (`--imap-port`, `--smtp-port`,

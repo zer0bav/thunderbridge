@@ -1,5 +1,5 @@
 use super::*;
-use crate::backend::memory::{DEMO_PASSWORD, MemoryBackend};
+use crate::backend::memory::{DEMO_ADDRESS, DEMO_PASSWORD, MemoryBackend};
 use crate::testutil::Client;
 
 fn mailbox(uids: &[u32]) -> Vec<Msg> {
@@ -73,10 +73,10 @@ fn envelope_shape() {
 
 async fn start() -> (Arc<MemoryBackend>, std::net::SocketAddr) {
     let backend = Arc::new(MemoryBackend::demo());
-    let server = Server::new(backend.clone(), UidStore::in_memory());
+    let server = Hub::new(backend.clone(), |_| UidStore::in_memory());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(serve(server, listener, None));
+    tokio::spawn(serve(server, listener, crate::tls::Mode::Plain));
     (backend, addr)
 }
 
@@ -435,4 +435,120 @@ async fn expunge_held_back_during_fetch_is_sent_by_noop() {
     assert!(!r.iter().any(|l| l.ends_with("EXPUNGE")), "{r:?}");
     let r = c.cmd("a3 NOOP").await;
     assert_eq!(r[0], "* 1 EXPUNGE", "{r:?}");
+}
+
+#[tokio::test]
+async fn attachments_are_served() {
+    let (b, addr) = start().await;
+    let raw = "From: demo@thunderbridge.local\r\nTo: demo@thunderbridge.local\r\n\
+               Subject: With a file\r\nMIME-Version: 1.0\r\n\
+               Content-Type: multipart/mixed; boundary=\"zz\"\r\n\r\n\
+               --zz\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nSee the PDF.\r\n\
+               --zz\r\nContent-Type: application/pdf; name=\"r.pdf\"\r\n\
+               Content-Disposition: attachment; filename=\"r.pdf\"\r\n\
+               Content-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--zz--\r\n";
+    b.account()
+        .send(raw.as_bytes(), &[DEMO_ADDRESS.to_string()])
+        .await
+        .unwrap();
+    let mut c = login(addr).await;
+    let r = c.cmd("a1 SELECT INBOX").await;
+    assert!(r.contains(&"* 5 EXISTS".to_string()), "{r:?}");
+
+    let r = c.cmd("a2 FETCH 5 (BODYSTRUCTURE RFC822.SIZE)").await;
+    assert!(
+        r[0].contains(r#"("application" "pdf" ("name" "r.pdf") NIL NIL "base64" "#),
+        "{r:?}"
+    );
+    assert!(r[0].contains(r#" "mixed" ("boundary" "#), "{r:?}");
+    let size: usize = r[0]
+        .split("RFC822.SIZE ")
+        .nth(1)
+        .and_then(|s| s.trim_end_matches(')').split(' ').next())
+        .and_then(|s| s.parse().ok())
+        .unwrap();
+
+    // Part 2 is the PDF, still base64 as on the wire.
+    let r = c.cmd("a3 FETCH 5 (BODY.PEEK[2])").await;
+    assert!(r[0].ends_with("BODY[2] {14}"), "{r:?}");
+    assert_eq!(r[1], "JVBERi0xLjQK");
+
+    // The whole message has exactly the size reported once it was built.
+    let r = c.cmd("a4 FETCH 5 (BODY.PEEK[])").await;
+    assert!(r[0].ends_with(&format!("BODY[] {{{size}}}")), "{r:?}");
+    let r = c.cmd("a5 FETCH 5 (RFC822.SIZE)").await;
+    assert!(r[0].contains(&format!("RFC822.SIZE {size}")), "{r:?}");
+}
+
+#[tokio::test]
+async fn starttls_upgrades_the_connection() {
+    let (acceptor, connector) = crate::tls::test_pair();
+    let server = Hub::new(Arc::new(MemoryBackend::demo()), |_| UidStore::in_memory());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(serve(
+        server,
+        listener,
+        crate::tls::Mode::StartTls(acceptor),
+    ));
+
+    let mut c = Client::connect(addr).await;
+    assert!(c.greeting().await.contains(" STARTTLS]"));
+    let r = c.cmd("a1 STARTTLS").await;
+    assert_eq!(r, vec!["a1 OK Begin TLS negotiation now"]);
+    let mut c = c.start_tls(&connector).await;
+    // Over TLS the offer is gone, and the session works as usual.
+    let r = c.cmd("a2 CAPABILITY").await;
+    assert!(!r[0].contains("STARTTLS"), "{r:?}");
+    assert!(c.cmd("a3 STARTTLS").await[0].starts_with("a3 BAD"));
+    let r = c
+        .cmd(&format!("a4 LOGIN {DEMO_ADDRESS} {DEMO_PASSWORD}"))
+        .await;
+    assert!(r.last().unwrap().starts_with("a4 OK"), "{r:?}");
+}
+
+#[tokio::test]
+async fn accounts_are_kept_apart() {
+    let backend = Arc::new(MemoryBackend::demo().with_account("alice", "alice-pw"));
+    let alice = backend.account_named("alice").clone();
+    alice.insert(
+        &[crate::backend::label::INBOX],
+        Message {
+            subject: "only for alice".into(),
+            ..Default::default()
+        },
+    );
+    let hub = Hub::new(backend.clone(), |_| UidStore::in_memory());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(serve(hub, listener, crate::tls::Mode::Plain));
+
+    let mut demo = login(addr).await;
+    let mut a = Client::connect(addr).await;
+    a.greeting().await;
+    ok(&a.cmd("l1 LOGIN alice alice-pw").await);
+    assert!(a.cmd("l2 LOGIN alice alice-pw").await[0].starts_with("l2 BAD"));
+
+    let r = a.cmd("a1 SELECT INBOX").await;
+    assert!(r.contains(&"* 1 EXISTS".to_string()), "{r:?}");
+    let r = a
+        .cmd("a2 FETCH 1 (BODY.PEEK[HEADER.FIELDS (SUBJECT)])")
+        .await;
+    assert!(r.iter().any(|l| l == "Subject: only for alice"), "{r:?}");
+
+    let r = demo.cmd("d1 SELECT INBOX").await;
+    assert!(r.contains(&"* 4 EXISTS".to_string()), "{r:?}");
+
+    // New mail for one account reaches only that account's connections.
+    alice.insert(
+        &[crate::backend::label::INBOX],
+        Message {
+            subject: "second".into(),
+            ..Default::default()
+        },
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(a.cmd("a3 NOOP").await.contains(&"* 2 EXISTS".to_string()));
+    let r = demo.cmd("d2 NOOP").await;
+    assert_eq!(r, vec!["d2 OK NOOP completed"]);
 }

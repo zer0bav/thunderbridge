@@ -182,7 +182,13 @@ fn structure(top: &[u8], msg: &Message, part: &MessagePart, limit: u32) -> Strin
         "({} {} {p} {} {} {} {size}",
         q(&typ),
         q(&sub),
-        nstr(part.content_id().unwrap_or("")),
+        // The header's value, brackets included: clients match it against `cid:` links.
+        nstr(
+            &part
+                .content_id()
+                .map(|c| format!("<{}>", c.trim_matches(['<', '>'])))
+                .unwrap_or_default()
+        ),
         nstr(part.content_description().unwrap_or("")),
         q(&enc),
     );

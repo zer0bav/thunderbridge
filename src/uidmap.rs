@@ -25,19 +25,50 @@ pub struct UidStore {
     path: Option<std::path::PathBuf>,
 }
 
-fn path() -> Option<std::path::PathBuf> {
+fn config_dir() -> Option<std::path::PathBuf> {
     let dirs = directories::ProjectDirs::from("", "", "thunderbridge")?;
     let dir = dirs.config_dir().to_path_buf();
     std::fs::create_dir_all(&dir).ok()?;
-    Some(dir.join("uidmap.json"))
+    Some(dir)
 }
 
+/// The map's file name for an account: `uidmap-<user>.json`, with anything that is not
+/// safe in a file name replaced.
+fn file_name(user: &str) -> String {
+    let safe: String = user
+        .to_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '@' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("uidmap-{}.json", safe.trim_start_matches('.'))
+}
+
+/// The single map file of releases that served one account.
+const LEGACY: &str = "uidmap.json";
+
 impl UidStore {
-    /// Loads the persistent map from the config directory.
-    pub fn load() -> Self {
-        let Some(p) = path() else {
-            return Self::default();
-        };
+    /// Loads an account's persistent map from the config directory. With `claim_legacy`
+    /// (one account is served), an old single `uidmap.json` becomes this account's map,
+    /// so the mail client keeps its cache across the upgrade.
+    pub fn load_for(user: &str, claim_legacy: bool) -> Self {
+        match config_dir() {
+            Some(dir) => Self::load_in(&dir, user, claim_legacy),
+            None => Self::default(),
+        }
+    }
+
+    fn load_in(dir: &std::path::Path, user: &str, claim_legacy: bool) -> Self {
+        let p = dir.join(file_name(user));
+        let legacy = dir.join(LEGACY);
+        if claim_legacy && !p.exists() && legacy.exists() {
+            let _ = std::fs::rename(&legacy, &p);
+        }
         let mut store: Self = match std::fs::read_to_string(&p) {
             Ok(s) if !s.trim().is_empty() => serde_json::from_str(&s).unwrap_or_default(),
             _ => Self::default(),
@@ -146,5 +177,31 @@ mod tests {
         let mut back: UidStore = serde_json::from_str(&json).unwrap();
         assert_eq!(back.uid_for("0", "x"), 1);
         assert_eq!(back.uid_for("0", "y"), 2);
+    }
+
+    #[test]
+    fn per_account_files_and_legacy_claim() {
+        let dir = std::env::temp_dir().join(format!("tb-uidmap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut old = UidStore {
+            path: Some(dir.join(LEGACY)),
+            ..Default::default()
+        };
+        let uid = old.uid_for("0", "m1");
+        old.save();
+
+        // Serving several accounts: nobody claims the old file.
+        let other = UidStore::load_in(&dir, "bob", false);
+        assert!(other.folders.is_empty());
+        assert!(dir.join(LEGACY).exists());
+
+        // Serving one account: it takes the old map over.
+        let mut mine = UidStore::load_in(&dir, "Alice@Proton.me", true);
+        assert_eq!(mine.uid_for("0", "m1"), uid);
+        assert!(!dir.join(LEGACY).exists());
+        assert!(dir.join("uidmap-alice@proton.me.json").exists());
+        assert_eq!(file_name("../x y"), "uidmap-_x_y.json");
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::{
-    Account, Backend, Change, EventBatch, Folder, Message, MessageAddress, SentLog,
+    Account, Attachment, Backend, Change, EventBatch, Folder, Message, MessageAddress, SentLog,
     is_system_folder, label, system_folders,
 };
 
@@ -16,19 +16,32 @@ pub const DEMO_ADDRESS: &str = "demo@thunderbridge.local";
 pub const DEMO_PASSWORD: &str = "demo";
 
 pub struct MemoryBackend {
+    /// The first is the demo account; tests may add more.
+    accounts: Vec<Arc<MemoryAccount>>,
     account: Arc<MemoryAccount>,
 }
 
 impl MemoryBackend {
     /// An empty mailbox that accepts `password`.
     pub fn empty(password: &str) -> Self {
+        let account = MemoryAccount::new(DEMO_ADDRESS, password);
         Self {
-            account: Arc::new(MemoryAccount {
-                password: password.to_string(),
-                state: Mutex::new(State::default()),
-                sent: SentLog::default(),
-            }),
+            accounts: vec![account.clone()],
+            account,
         }
+    }
+
+    /// Adds another empty account (tests of serving several accounts).
+    #[cfg(test)]
+    pub fn with_account(mut self, name: &str, password: &str) -> Self {
+        self.accounts.push(MemoryAccount::new(name, password));
+        self
+    }
+
+    /// The account with this name.
+    #[cfg(test)]
+    pub fn account_named(&self, name: &str) -> &Arc<MemoryAccount> {
+        self.accounts.iter().find(|a| a.name == name).unwrap()
     }
 
     /// A mailbox pre-filled with a handful of sample messages.
@@ -64,11 +77,13 @@ impl MemoryBackend {
 impl Backend for MemoryBackend {
     type Account = MemoryAccount;
 
+    /// Like Proton's: the password picks the account.
     async fn login(&self, _username: &str, password: &str) -> anyhow::Result<Arc<MemoryAccount>> {
-        if password != self.account.password {
-            anyhow::bail!("invalid credentials");
-        }
-        Ok(self.account.clone())
+        self.accounts
+            .iter()
+            .find(|a| a.password == password)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("invalid credentials"))
     }
 }
 
@@ -79,6 +94,8 @@ struct State {
     messages: HashMap<String, Message>,
     /// Every change ever made; an event cursor is an index into it.
     events: Vec<Change>,
+    /// Attachment ID → data. Stored apart from the message, as Proton does.
+    attachments: HashMap<String, Vec<u8>>,
 }
 
 impl State {
@@ -95,12 +112,22 @@ impl State {
 }
 
 pub struct MemoryAccount {
+    name: String,
     password: String,
     state: Mutex<State>,
     sent: SentLog,
 }
 
 impl MemoryAccount {
+    fn new(name: &str, password: &str) -> Arc<Self> {
+        Arc::new(Self {
+            name: name.to_string(),
+            password: password.to_string(),
+            state: Mutex::new(State::default()),
+            sent: SentLog::default(),
+        })
+    }
+
     /// Stores a message under the given labels (All Mail is added automatically) and
     /// returns its ID. Headers are synthesized when `msg.header` is empty.
     pub fn insert(&self, labels: &[&str], mut msg: Message) -> String {
@@ -117,7 +144,14 @@ impl MemoryAccount {
         if msg.header.is_empty() {
             msg.header = synth_header(&msg);
         }
-        msg.size = (msg.header.len() + msg.body.len() + 4) as i64;
+        msg.num_attachments = msg.attachments.len() as i32;
+        let att_bytes: usize = msg
+            .attachments
+            .iter()
+            .filter_map(|a| st.attachments.get(&a.id))
+            .map(Vec::len)
+            .sum();
+        msg.size = (msg.header.len() + msg.body.len() + 4 + att_bytes) as i64;
         let id = msg.id.clone();
         st.events.push(Change::Upsert(msg.metadata()));
         st.messages.insert(id.clone(), msg);
@@ -150,6 +184,59 @@ impl MemoryAccount {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn get(&self, id: &str) -> Option<Message> {
         self.state.lock().unwrap().messages.get(id).cloned()
+    }
+
+    /// Splits a raw message the way Proton stores it: header block, one body (HTML
+    /// preferred) and attachments, whose data is kept apart.
+    fn parse_raw(&self, raw: &[u8]) -> anyhow::Result<Message> {
+        let parsed = mail_parser::MessageParser::default()
+            .parse(raw)
+            .ok_or_else(|| anyhow::anyhow!("could not parse MIME"))?;
+        let header = String::from_utf8_lossy(&raw[..find_header_end(raw)])
+            .trim_end()
+            .to_string();
+        let (body, mime_type) = crate::mime::body_of(&parsed);
+        let list = |a: Option<&mail_parser::Address>| -> Vec<MessageAddress> {
+            a.map(|a| {
+                a.iter()
+                    .map(|x| addr(x.name().unwrap_or(""), x.address().unwrap_or("")))
+                    .collect()
+            })
+            .unwrap_or_default()
+        };
+        let mut attachments = Vec::new();
+        let mut st = self.state.lock().unwrap();
+        for a in crate::mime::attachments_of(&parsed) {
+            st.next_id += 1;
+            let id = format!("att-{}", st.next_id);
+            let headers = a
+                .content_id
+                .as_ref()
+                .map(|cid| serde_json::json!({ "content-id": format!("<{cid}>") }));
+            attachments.push(Attachment {
+                id: id.clone(),
+                name: a.name,
+                size: a.data.len() as i64,
+                mime_type: a.mime_type,
+                disposition: Some(if a.inline { "inline" } else { "attachment" }.to_string()),
+                headers,
+                ..Default::default()
+            });
+            st.attachments.insert(id, a.data);
+        }
+        Ok(Message {
+            subject: parsed.subject().unwrap_or("").to_string(),
+            sender: list(parsed.from()).into_iter().next(),
+            to_list: list(parsed.to()),
+            cc_list: list(parsed.cc()),
+            time: parsed.date().map(|d| d.to_timestamp()).unwrap_or(0),
+            external_id: parsed.message_id().map(str::to_string),
+            header,
+            body,
+            mime_type: mime_type.to_string(),
+            attachments,
+            ..Default::default()
+        })
     }
 }
 
@@ -202,6 +289,16 @@ impl Account for MemoryAccount {
             .ok_or_else(|| anyhow::anyhow!("no such message: {id}"))
     }
 
+    async fn attachment(&self, att: &Attachment) -> anyhow::Result<Vec<u8>> {
+        self.state
+            .lock()
+            .unwrap()
+            .attachments
+            .get(&att.id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("no such attachment: {}", att.id))
+    }
+
     async fn set_read(&self, ids: &[String], read: bool) -> anyhow::Result<()> {
         let unread = if read { 0 } else { 1 };
         self.state
@@ -246,7 +343,7 @@ impl Account for MemoryAccount {
     }
 
     async fn import(&self, label: &str, raw: &[u8], unread: bool) -> anyhow::Result<String> {
-        let mut msg = parse_raw(raw)?;
+        let mut msg = self.parse_raw(raw)?;
         msg.unread = unread as i32;
         Ok(self.insert(&[label], msg))
     }
@@ -269,6 +366,10 @@ impl Account for MemoryAccount {
         std::time::Duration::from_millis(50)
     }
 
+    fn name(&self) -> &str {
+        &self.name
+    }
+
     fn sent_log(&self) -> &SentLog {
         &self.sent
     }
@@ -277,7 +378,7 @@ impl Account for MemoryAccount {
         let msg = Message {
             sender: Some(addr("Demo User", DEMO_ADDRESS)),
             to_list: rcpts.iter().map(|r| addr("", r)).collect(),
-            ..parse_raw(raw)?
+            ..self.parse_raw(raw)?
         };
         self.insert(&[label::SENT], msg.clone());
         // Mail to yourself shows up in the Inbox, which makes the demo round-trip visible.
@@ -303,39 +404,6 @@ fn addr(name: &str, address: &str) -> MessageAddress {
 }
 
 /// Splits a raw RFC 822 message into a [`Message`] (header kept verbatim).
-fn parse_raw(raw: &[u8]) -> anyhow::Result<Message> {
-    let parsed = mail_parser::MessageParser::default()
-        .parse(raw)
-        .ok_or_else(|| anyhow::anyhow!("could not parse MIME"))?;
-    let header_end = find_header_end(raw);
-    let header = String::from_utf8_lossy(&raw[..header_end])
-        .trim_end()
-        .to_string();
-    let body = String::from_utf8_lossy(&raw[header_end..])
-        .trim_start_matches(['\r', '\n'])
-        .to_string();
-    let list = |a: Option<&mail_parser::Address>| -> Vec<MessageAddress> {
-        a.map(|a| {
-            a.iter()
-                .map(|x| addr(x.name().unwrap_or(""), x.address().unwrap_or("")))
-                .collect()
-        })
-        .unwrap_or_default()
-    };
-    Ok(Message {
-        subject: parsed.subject().unwrap_or("").to_string(),
-        sender: list(parsed.from()).into_iter().next(),
-        to_list: list(parsed.to()),
-        cc_list: list(parsed.cc()),
-        time: parsed.date().map(|d| d.to_timestamp()).unwrap_or(0),
-        external_id: parsed.message_id().map(str::to_string),
-        header,
-        body,
-        mime_type: "text/plain".to_string(),
-        ..Default::default()
-    })
-}
-
 fn find_header_end(raw: &[u8]) -> usize {
     raw.windows(4)
         .position(|w| w == b"\r\n\r\n")

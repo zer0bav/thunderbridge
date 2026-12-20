@@ -14,6 +14,8 @@ pub mod path {
     pub const DELETE: &str = "/mail/v4/messages/delete";
     pub const IMPORT: &str = "/mail/v4/messages/import";
     pub const EVENTS: &str = "/core/v4/events";
+    /// `GET {ATTACHMENTS}/{id}` downloads the data packet; `POST` uploads one.
+    pub const ATTACHMENTS: &str = "/mail/v4/attachments";
 }
 
 /// Proton accepts at most this many message IDs per bulk call.

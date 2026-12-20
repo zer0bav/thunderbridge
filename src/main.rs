@@ -6,6 +6,7 @@
 
 mod backend;
 mod imap;
+mod mime;
 mod proton;
 mod session;
 mod smtp;
@@ -44,19 +45,22 @@ enum Command {
     Logout { username: String },
     /// Start only the IMAP server.
     Imap {
-        username: String,
+        /// Accounts to serve (default: every saved session).
+        usernames: Vec<String>,
         #[command(flatten)]
         listen: Listen,
     },
     /// Start only the SMTP server.
     Smtp {
-        username: String,
+        /// Accounts to serve (default: every saved session).
+        usernames: Vec<String>,
         #[command(flatten)]
         listen: Listen,
     },
     /// Run IMAP + SMTP together (plaintext + optional TLS ports).
     Serve {
-        username: String,
+        /// Accounts to serve (default: every saved session).
+        usernames: Vec<String>,
         #[command(flatten)]
         listen: Listen,
     },
@@ -68,7 +72,8 @@ enum Command {
     },
     /// Install and enable the systemd user service (starts automatically at login).
     InstallService {
-        username: String,
+        /// Accounts to serve (default: every saved session at start-up).
+        usernames: Vec<String>,
         /// Also open TLS ports.
         #[arg(long)]
         tls: bool,
@@ -110,11 +115,11 @@ async fn main() {
         Command::Auth { username } => cmd_auth(&username).await,
         Command::Status => cmd_status(),
         Command::Logout { username } => cmd_logout(&username),
-        Command::Imap { username, listen } => run_proton(username, listen, true, false).await,
-        Command::Smtp { username, listen } => run_proton(username, listen, false, true).await,
-        Command::Serve { username, listen } => run_proton(username, listen, true, true).await,
+        Command::Imap { usernames, listen } => run_proton(usernames, listen, true, false).await,
+        Command::Smtp { usernames, listen } => run_proton(usernames, listen, false, true).await,
+        Command::Serve { usernames, listen } => run_proton(usernames, listen, true, true).await,
         Command::Demo { listen } => cmd_demo(listen).await,
-        Command::InstallService { username, tls } => cmd_install_service(&username, tls),
+        Command::InstallService { usernames, tls } => cmd_install_service(&usernames, tls),
         Command::TrustThunderbird => cmd_trust_thunderbird(),
         Command::ExportCert { out } => cmd_export_cert(out),
     };
@@ -125,7 +130,7 @@ async fn main() {
 }
 
 /// Writes and enables the systemd user service.
-fn cmd_install_service(username: &str, tls: bool) -> anyhow::Result<()> {
+fn cmd_install_service(usernames: &[String], tls: bool) -> anyhow::Result<()> {
     let exe = std::env::current_exe()?;
     let dirs =
         directories::BaseDirs::new().ok_or_else(|| anyhow::anyhow!("home directory not found"))?;
@@ -134,13 +139,14 @@ fn cmd_install_service(username: &str, tls: bool) -> anyhow::Result<()> {
     let unit_path = unit_dir.join("thunderbridge.service");
 
     let tls_flag = if tls { " --tls" } else { "" };
+    let users: String = usernames.iter().map(|u| format!(" {u}")).collect();
     let unit = format!(
         "[Unit]\n\
          Description=thunderbridge ProtonMail bridge\n\
          After=network-online.target\n\
          Wants=network-online.target\n\n\
          [Service]\n\
-         ExecStart={exe} serve {username}{tls_flag}\n\
+         ExecStart={exe} serve{users}{tls_flag}\n\
          Restart=on-failure\n\
          RestartSec=5\n\n\
          [Install]\n\
@@ -270,16 +276,29 @@ fn thunderbird_profiles() -> Vec<std::path::PathBuf> {
     profiles
 }
 
-/// Serves the stored Proton session for `username`.
+/// Serves the stored Proton sessions of `usernames` (all of them when empty).
 async fn run_proton(
-    username: String,
+    mut usernames: Vec<String>,
     listen: Listen,
     imap: bool,
     smtp: bool,
 ) -> anyhow::Result<()> {
-    let backend = Arc::new(backend::proton::ProtonBackend::new(username));
-    eprintln!("thunderbridge: serving {}", backend.username());
-    run_servers(backend, uidmap::UidStore::load(), listen, imap, smtp).await
+    let saved = store::list_usernames()?;
+    if usernames.is_empty() {
+        usernames = saved;
+        usernames.sort();
+    } else if let Some(u) = usernames.iter().find(|u| !saved.contains(u)) {
+        anyhow::bail!("no saved session for {u}: run `thunderbridge auth {u}` first");
+    }
+    if usernames.is_empty() {
+        anyhow::bail!("no saved session: run `thunderbridge auth <username>` first");
+    }
+    // A single account takes over the UID map of releases that served only one.
+    let claim_legacy = usernames.len() == 1;
+    let backend = Arc::new(backend::proton::ProtonBackend::new(usernames));
+    eprintln!("thunderbridge: serving {}", backend.usernames().join(", "));
+    let uids = move |user: &str| uidmap::UidStore::load_for(user, claim_legacy);
+    run_servers(backend, uids, listen, imap, smtp).await
 }
 
 /// Serves an in-memory demo mailbox.
@@ -299,14 +318,21 @@ async fn cmd_demo(listen: Listen) -> anyhow::Result<()> {
         "Send a message to {} to see it arrive.",
         backend::memory::DEMO_ADDRESS
     );
-    run_servers(backend, uidmap::UidStore::in_memory(), listen, true, true).await
+    run_servers(
+        backend,
+        |_| uidmap::UidStore::in_memory(),
+        listen,
+        true,
+        true,
+    )
+    .await
 }
 
 /// Runs the requested IMAP/SMTP listeners (plaintext + optional TLS) on one shared backend
 /// until the first one fails.
 async fn run_servers<B: backend::Backend>(
     backend: Arc<B>,
-    uids: uidmap::UidStore,
+    uids: impl Fn(&str) -> uidmap::UidStore + Send + Sync + 'static,
     listen: Listen,
     imap: bool,
     smtp: bool,
@@ -324,26 +350,39 @@ async fn run_servers<B: backend::Backend>(
     } else {
         None
     };
-    let imap_server = imap::Server::new(backend.clone(), uids);
+    // The plaintext ports (loopback only) offer STARTTLS when a certificate is loaded.
+    let plain = match &acceptor {
+        Some(acc) => tls::Mode::StartTls(acc.clone()),
+        None => tls::Mode::Plain,
+    };
+    let imap_server = imap::Hub::new(backend.clone(), uids);
     let mut tasks = tokio::task::JoinSet::new();
     if imap {
         if loopback {
             let l = bind(listen.imap_port).await?;
-            tasks.spawn(imap::serve(imap_server.clone(), l, None));
+            tasks.spawn(imap::serve(imap_server.clone(), l, plain.clone()));
         }
         if let Some(acc) = &acceptor {
             let l = bind(listen.imaps_port).await?;
-            tasks.spawn(imap::serve(imap_server.clone(), l, Some(acc.clone())));
+            tasks.spawn(imap::serve(
+                imap_server.clone(),
+                l,
+                tls::Mode::Implicit(acc.clone()),
+            ));
         }
     }
     if smtp {
         if loopback {
             let l = bind(listen.smtp_port).await?;
-            tasks.spawn(smtp::serve(backend.clone(), l, None));
+            tasks.spawn(smtp::serve(backend.clone(), l, plain.clone()));
         }
         if let Some(acc) = &acceptor {
             let l = bind(listen.smtps_port).await?;
-            tasks.spawn(smtp::serve(backend.clone(), l, Some(acc.clone())));
+            tasks.spawn(smtp::serve(
+                backend.clone(),
+                l,
+                tls::Mode::Implicit(acc.clone()),
+            ));
         }
     }
     // Stop on the first listener that exits.

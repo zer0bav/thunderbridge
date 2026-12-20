@@ -34,7 +34,7 @@ cargo build --release
 
 ./target/release/thunderbridge auth <proton-username>          # once: prints your bridge password
 ./target/release/thunderbridge trust-thunderbird               # once: trust the local TLS cert
-./target/release/thunderbridge serve <proton-username> --tls   # run the bridge
+./target/release/thunderbridge serve --tls                     # run the bridge (every saved account)
 ```
 
 Then add the account to your mail client:
@@ -47,8 +47,11 @@ Then add the account to your mail client:
 | Username            | your Proton address                            |
 | Password            | the **bridge password** from `auth`            |
 
-Plain ports `1143` (IMAP) and `1025` (SMTP) are also available with connection security
-*None*. That traffic never leaves your machine.
+Plain ports `1143` (IMAP) and `1025` (SMTP) are also available, with connection security
+*STARTTLS* (when `--tls` is on) or *None*. That traffic never leaves your machine.
+
+Several Proton accounts can share one bridge: run `auth` once per account. Each account
+has its own bridge password, and that password decides which mailbox a login opens.
 
 Full walkthrough: **[Setting up Thunderbird](docs/THUNDERBIRD.md)** ·
 **[Solving the CAPTCHA](docs/CAPTCHA.md)**
@@ -99,6 +102,9 @@ wall, and at people who want a small, auditable Rust codebase.
 | Delete (EXPUNGE), MOVE/COPY, `\Flagged` ↔ Starred           | ✅ |
 | APPEND (Drafts, no duplicate Sent copies)                   | ✅ |
 | Server-side SEARCH                                          | ✅ |
+| Attachments (receive and send), exact BODYSTRUCTURE         | ✅ |
+| STARTTLS; SMTP SIZE / 8BITMIME                              | ✅ |
+| Several accounts in one bridge                              | ✅ |
 | macOS and Windows (service + certificate trust)             | 🚧 |
 | Prebuilt binaries, AUR, Docker, crates.io                   | 🚧 |
 
@@ -112,10 +118,11 @@ if you want to help.
 thunderbridge auth <user>              Log in and print the bridge password
 thunderbridge status                   List saved sessions
 thunderbridge logout <user>            Remove a saved session
-thunderbridge serve <user> [--tls]     Run IMAP + SMTP (plain 1143/1025, TLS 1993/1465)
-thunderbridge imap <user> / smtp <user>  Run a single server
+thunderbridge serve [user...] [--tls]  Run IMAP + SMTP (plain 1143/1025, TLS 1993/1465);
+                                       no user: every saved session
+thunderbridge imap / smtp [user...]    Run a single server
 thunderbridge demo [--tls]             Run against an in-memory demo mailbox
-thunderbridge install-service <user> [--tls]  Install a systemd user service
+thunderbridge install-service [user...] [--tls]  Install a systemd user service
 thunderbridge trust-thunderbird        Trust the TLS cert in every Thunderbird profile
 thunderbridge export-cert [--out f]    Write the TLS cert as PEM for other clients
 ```
@@ -125,7 +132,7 @@ thunderbridge export-cert [--out f]    Write the TLS cert as PEM for other clien
 ### Run at login (systemd)
 
 ```sh
-thunderbridge install-service <proton-username> --tls
+thunderbridge install-service --tls        # serves every saved account
 systemctl --user daemon-reload
 systemctl --user enable --now thunderbridge
 journalctl --user -u thunderbridge -f      # logs
@@ -176,6 +183,7 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md).
 - [x] Real IDLE push and incremental sync through Proton's event stream
 - [x] EXPUNGE, MOVE/COPY, `\Flagged` ↔ Starred, APPEND
 - [x] Server-side SEARCH
+- [x] Attachments, STARTTLS, several accounts in one bridge
 - [x] A `demo` mode with a fake mailbox, for trying the bridge without an account
 - [ ] macOS (launchd, Keychain) and Windows (Task Scheduler, cert store) support
 - [ ] Prebuilt binaries, Homebrew, AUR, Docker image, `cargo install`
