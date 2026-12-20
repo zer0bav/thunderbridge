@@ -1,0 +1,20 @@
+pkgbase = thunderbridge-git
+	pkgdesc = Local IMAP/SMTP bridge for ProtonMail that works with free accounts (git)
+	pkgver = 0.2.0.r0.g0000000
+	pkgrel = 1
+	url = https://github.com/zer0bav/thunderbridge
+	arch = x86_64
+	arch = aarch64
+	license = MIT
+	makedepends = git
+	makedepends = cargo
+	depends = gcc-libs
+	depends = glibc
+	optdepends = nss: certutil, for `thunderbridge trust` (Thunderbird certificate trust)
+	provides = thunderbridge
+	conflicts = thunderbridge
+	options = !lto
+	source = thunderbridge::git+https://github.com/zer0bav/thunderbridge.git
+	sha256sums = SKIP
+
+pkgname = thunderbridge-git

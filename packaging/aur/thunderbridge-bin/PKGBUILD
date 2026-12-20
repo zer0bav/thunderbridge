@@ -1,0 +1,29 @@
+# Maintainer: zer0bav <https://github.com/zer0bav>
+# After a release is published, run `updpkgsums` to fill in the checksums.
+pkgname=thunderbridge-bin
+_pkgname=thunderbridge
+pkgver=0.2.0
+pkgrel=1
+pkgdesc="Local IMAP/SMTP bridge for ProtonMail that works with free accounts (prebuilt)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/zer0bav/thunderbridge"
+license=('MIT')
+depends=('gcc-libs' 'glibc')
+optdepends=('nss: certutil, for `thunderbridge trust` (Thunderbird certificate trust)')
+provides=("$_pkgname")
+conflicts=("$_pkgname")
+source=("$_pkgname-$pkgver.service::https://raw.githubusercontent.com/zer0bav/thunderbridge/v$pkgver/packaging/systemd/thunderbridge.service")
+source_x86_64=("$_pkgname-$pkgver-x86_64.tar.xz::$url/releases/download/v$pkgver/$_pkgname-x86_64-unknown-linux-gnu.tar.xz")
+source_aarch64=("$_pkgname-$pkgver-aarch64.tar.xz::$url/releases/download/v$pkgver/$_pkgname-aarch64-unknown-linux-gnu.tar.xz")
+sha256sums=('SKIP')
+sha256sums_x86_64=('SKIP')
+sha256sums_aarch64=('SKIP')
+
+package() {
+  cd "$srcdir/$_pkgname-$CARCH-unknown-linux-gnu"
+  install -Dm755 "$_pkgname" "$pkgdir/usr/bin/$_pkgname"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 "$srcdir/$_pkgname-$pkgver.service" \
+    "$pkgdir/usr/lib/systemd/user/$_pkgname.service"
+}

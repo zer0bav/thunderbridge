@@ -6,7 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-20
+
 ### Added
+- Release builds for Linux (x86_64, aarch64), macOS (x86_64, Apple silicon) and Windows
+  (x86_64), with shell and PowerShell installers and a Homebrew formula (cargo-dist).
+- AUR packages (`thunderbridge-bin`, `thunderbridge-git`) with a systemd user unit, a
+  Docker image on ghcr.io (amd64, arm64), and `docs/DOCKER.md`.
+- Crate metadata for crates.io; the minimum supported Rust version is 1.88.
+- `thunderbridge --version`.
 - `thunderbridge demo`: serves an in-memory mailbox, no Proton account needed.
 - `--bind` for `serve`, `imap`, `smtp` and `demo`. A non-loopback address requires `--tls`
   and opens only the TLS ports.
@@ -104,4 +112,5 @@ All notable changes to this project are documented here. The format follows
 - Optional self-signed TLS ports, `trust-thunderbird` and `export-cert`.
 - systemd user service installer.
 
-[Unreleased]: https://github.com/zer0bav/thunderbridge/compare/bc11a70...HEAD
+[Unreleased]: https://github.com/zer0bav/thunderbridge/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/zer0bav/thunderbridge/compare/bc11a70...v0.2.0

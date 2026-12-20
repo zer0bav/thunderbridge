@@ -1,0 +1,9 @@
+target/
+.git/
+.github/
+packaging/
+docs/
+tools/
+*.md
+!README.md
+!CHANGELOG.md
