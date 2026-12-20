@@ -4,20 +4,25 @@
 //! a CAPTCHA (browser) or an email/sms code, stores the session encrypted on disk, and
 //! prints the bridge password to enter into Thunderbird.
 
+mod backend;
 mod imap;
 mod proton;
 mod session;
 mod smtp;
 mod store;
+#[cfg(test)]
+mod testutil;
 mod tls;
 mod uidmap;
 
 use std::io::{self, Write};
+use std::net::IpAddr;
+use std::sync::Arc;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
 use proton::client::ApiError;
-use proton::{humanverify, Client};
+use proton::{Client, humanverify};
 
 #[derive(Parser)]
 #[command(name = "thunderbridge", about = "ProtonMail ↔ Thunderbird bridge")]
@@ -36,35 +41,30 @@ enum Command {
     /// List saved sessions.
     Status,
     /// Remove a saved session.
-    Logout {
-        username: String,
-    },
-    /// Start the IMAP server (Thunderbird connects to 127.0.0.1:1143).
+    Logout { username: String },
+    /// Start only the IMAP server.
     Imap {
         username: String,
-        #[arg(long, default_value_t = 1143)]
-        port: u16,
+        #[command(flatten)]
+        listen: Listen,
     },
-    /// Start the SMTP server (Thunderbird sends via 127.0.0.1:1025).
+    /// Start only the SMTP server.
     Smtp {
         username: String,
-        #[arg(long, default_value_t = 1025)]
-        port: u16,
+        #[command(flatten)]
+        listen: Listen,
     },
     /// Run IMAP + SMTP together (plaintext + optional TLS ports).
     Serve {
         username: String,
-        #[arg(long, default_value_t = 1143)]
-        imap_port: u16,
-        #[arg(long, default_value_t = 1025)]
-        smtp_port: u16,
-        /// Also open TLS (self-signed) ports.
-        #[arg(long)]
-        tls: bool,
-        #[arg(long, default_value_t = 1993)]
-        imaps_port: u16,
-        #[arg(long, default_value_t = 1465)]
-        smtps_port: u16,
+        #[command(flatten)]
+        listen: Listen,
+    },
+    /// Run the bridge against an in-memory demo mailbox: no Proton account needed.
+    /// Log in with any username and the password "demo".
+    Demo {
+        #[command(flatten)]
+        listen: Listen,
     },
     /// Install and enable the systemd user service (starts automatically at login).
     InstallService {
@@ -84,6 +84,25 @@ enum Command {
     },
 }
 
+/// Listener options shared by `serve`, `imap`, `smtp` and `demo`.
+#[derive(Args, Clone)]
+struct Listen {
+    /// Address to listen on. Anything other than a loopback address serves TLS ports only.
+    #[arg(long, default_value = "127.0.0.1")]
+    bind: IpAddr,
+    #[arg(long, default_value_t = 1143)]
+    imap_port: u16,
+    #[arg(long, default_value_t = 1025)]
+    smtp_port: u16,
+    /// Also open TLS (self-signed) ports.
+    #[arg(long)]
+    tls: bool,
+    #[arg(long, default_value_t = 1993)]
+    imaps_port: u16,
+    #[arg(long, default_value_t = 1465)]
+    smtps_port: u16,
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
@@ -91,16 +110,10 @@ async fn main() {
         Command::Auth { username } => cmd_auth(&username).await,
         Command::Status => cmd_status(),
         Command::Logout { username } => cmd_logout(&username),
-        Command::Imap { username, port } => imap::serve(username, port).await,
-        Command::Smtp { username, port } => smtp::serve(username, port).await,
-        Command::Serve {
-            username,
-            imap_port,
-            smtp_port,
-            tls,
-            imaps_port,
-            smtps_port,
-        } => run_serve(username, imap_port, smtp_port, tls, imaps_port, smtps_port).await,
+        Command::Imap { username, listen } => run_proton(username, listen, true, false).await,
+        Command::Smtp { username, listen } => run_proton(username, listen, false, true).await,
+        Command::Serve { username, listen } => run_proton(username, listen, true, true).await,
+        Command::Demo { listen } => cmd_demo(listen).await,
         Command::InstallService { username, tls } => cmd_install_service(&username, tls),
         Command::TrustThunderbird => cmd_trust_thunderbird(),
         Command::ExportCert { out } => cmd_export_cert(out),
@@ -114,8 +127,8 @@ async fn main() {
 /// Writes and enables the systemd user service.
 fn cmd_install_service(username: &str, tls: bool) -> anyhow::Result<()> {
     let exe = std::env::current_exe()?;
-    let dirs = directories::BaseDirs::new()
-        .ok_or_else(|| anyhow::anyhow!("home directory not found"))?;
+    let dirs =
+        directories::BaseDirs::new().ok_or_else(|| anyhow::anyhow!("home directory not found"))?;
     let unit_dir = dirs.config_dir().join("systemd/user");
     std::fs::create_dir_all(&unit_dir)?;
     let unit_path = unit_dir.join("thunderbridge.service");
@@ -257,44 +270,87 @@ fn thunderbird_profiles() -> Vec<std::path::PathBuf> {
     profiles
 }
 
-/// Runs IMAP + SMTP (plaintext + optional TLS) concurrently.
-async fn run_serve(
+/// Serves the stored Proton session for `username`.
+async fn run_proton(
     username: String,
-    imap_port: u16,
-    smtp_port: u16,
-    tls: bool,
-    imaps_port: u16,
-    smtps_port: u16,
+    listen: Listen,
+    imap: bool,
+    smtp: bool,
 ) -> anyhow::Result<()> {
-    let mut tasks: Vec<tokio::task::JoinHandle<anyhow::Result<()>>> = Vec::new();
-    {
-        let u = username.clone();
-        tasks.push(tokio::spawn(async move { imap::serve(u, imap_port).await }));
+    let backend = Arc::new(backend::proton::ProtonBackend::new(username));
+    eprintln!("thunderbridge: serving {}", backend.username());
+    run_servers(backend, uidmap::UidStore::load(), listen, imap, smtp).await
+}
+
+/// Serves an in-memory demo mailbox.
+async fn cmd_demo(listen: Listen) -> anyhow::Result<()> {
+    let backend = Arc::new(backend::memory::MemoryBackend::demo());
+    let (imap, smtp) = if listen.tls && !listen.bind.is_loopback() {
+        (listen.imaps_port, listen.smtps_port)
+    } else {
+        (listen.imap_port, listen.smtp_port)
+    };
+    println!("thunderbridge demo: an in-memory mailbox, no Proton account involved.\n");
+    println!("  IMAP      {}:{imap}", listen.bind);
+    println!("  SMTP      {}:{smtp}", listen.bind);
+    println!("  Username  {}", backend::memory::DEMO_ADDRESS);
+    println!("  Password  {}\n", backend::memory::DEMO_PASSWORD);
+    println!(
+        "Send a message to {} to see it arrive.",
+        backend::memory::DEMO_ADDRESS
+    );
+    run_servers(backend, uidmap::UidStore::in_memory(), listen, true, true).await
+}
+
+/// Runs the requested IMAP/SMTP listeners (plaintext + optional TLS) on one shared backend
+/// until the first one fails.
+async fn run_servers<B: backend::Backend>(
+    backend: Arc<B>,
+    uids: uidmap::UidStore,
+    listen: Listen,
+    imap: bool,
+    smtp: bool,
+) -> anyhow::Result<()> {
+    let loopback = listen.bind.is_loopback();
+    if !loopback && !listen.tls {
+        anyhow::bail!(
+            "--bind {} is not a loopback address: add --tls (only the TLS ports are opened there)",
+            listen.bind
+        );
     }
-    {
-        let u = username.clone();
-        tasks.push(tokio::spawn(async move { smtp::serve(u, smtp_port).await }));
-    }
-    if tls {
-        let acceptor = tls::acceptor()?;
-        {
-            let (u, acc) = (username.clone(), acceptor.clone());
-            tasks.push(tokio::spawn(async move {
-                imap::serve_tls(u, imaps_port, acc).await
-            }));
+    let bind = |port: u16| tokio::net::TcpListener::bind((listen.bind, port));
+    let acceptor = if listen.tls {
+        Some(tls::acceptor()?)
+    } else {
+        None
+    };
+    let imap_server = imap::Server::new(backend.clone(), uids);
+    let mut tasks = tokio::task::JoinSet::new();
+    if imap {
+        if loopback {
+            let l = bind(listen.imap_port).await?;
+            tasks.spawn(imap::serve(imap_server.clone(), l, None));
         }
-        {
-            let (u, acc) = (username.clone(), acceptor.clone());
-            tasks.push(tokio::spawn(async move {
-                smtp::serve_tls(u, smtps_port, acc).await
-            }));
+        if let Some(acc) = &acceptor {
+            let l = bind(listen.imaps_port).await?;
+            tasks.spawn(imap::serve(imap_server.clone(), l, Some(acc.clone())));
         }
     }
-    // Stop on the first error/exit.
-    for t in tasks {
-        t.await??;
+    if smtp {
+        if loopback {
+            let l = bind(listen.smtp_port).await?;
+            tasks.spawn(smtp::serve(backend.clone(), l, None));
+        }
+        if let Some(acc) = &acceptor {
+            let l = bind(listen.smtps_port).await?;
+            tasks.spawn(smtp::serve(backend.clone(), l, Some(acc.clone())));
+        }
     }
-    Ok(())
+    // Stop on the first listener that exits.
+    match tasks.join_next().await {
+        Some(res) => res?,
+        None => Ok(()),
+    }
 }
 
 fn prompt_line(label: &str) -> anyhow::Result<String> {
@@ -341,12 +397,8 @@ async fn cmd_auth(username: &str) -> anyhow::Result<()> {
     };
 
     // Fetch the key salts (needed to unlock keys later); if it fails, still save the session.
-    let mut session =
-        store::CachedSession::from_auth(&auth, password.clone(), mailbox_password);
-    match client
-        .get_json::<serde_json::Value>("/keys/salts")
-        .await
-    {
+    let mut session = store::CachedSession::from_auth(&auth, password.clone(), mailbox_password);
+    match client.get_json::<serde_json::Value>("/keys/salts").await {
         Ok(v) => session.key_salts = v,
         Err(e) => eprintln!("warning: could not fetch key salts ({e}); will retry later"),
     }
@@ -374,7 +426,6 @@ fn cmd_status() -> anyhow::Result<()> {
     }
     Ok(())
 }
-
 
 fn cmd_logout(username: &str) -> anyhow::Result<()> {
     if store::remove(username)? {
