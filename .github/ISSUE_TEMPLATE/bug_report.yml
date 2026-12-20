@@ -1,0 +1,56 @@
+name: Bug report
+description: Something does not work as expected
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report! **Remove personal data** (addresses, subjects, message IDs)
+        from logs, and never post your bridge password, session file or tokens.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. thunderbridge serve <user> --tls
+        2. In Thunderbird, ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: thunderbridge version or commit
+      placeholder: v0.1.0 or bc11a70
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: Arch Linux, Ubuntu 24.04, macOS 15, Windows 11
+    validations:
+      required: true
+  - type: input
+    id: client
+    attributes:
+      label: Mail client and version
+      placeholder: Thunderbird 140, mutt 2.2, Evolution 3.56
+  - type: dropdown
+    id: account
+    attributes:
+      label: Proton plan
+      options:
+        - Free
+        - Paid
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log output (redacted)
+      render: text

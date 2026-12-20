@@ -1,0 +1,50 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
+[Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+- `thunderbridge demo`: serves an in-memory mailbox, no Proton account needed.
+- `--bind` for `serve`, `imap`, `smtp` and `demo`. A non-loopback address requires `--tls`
+  and opens only the TLS ports.
+- A `Backend`/`Account` abstraction between the IMAP/SMTP front-ends and Proton, and a
+  test suite (unit tests plus IMAP and SMTP sessions over TCP against the demo backend).
+- CI on Linux, macOS and Windows (fmt, clippy, tests) and a cargo-deny check.
+- `CONTRIBUTING.md`, `SECURITY.md`, issue and pull request templates.
+
+### Fixed
+- IMAP and SMTP (plain and TLS) now share one Proton session. Before, every SMTP login
+  opened its own session and rotated the single-use refresh token, which later broke the
+  IMAP connection's token refresh.
+- IMAP connections share one UID map. Before, each connection saved its own copy of
+  `uidmap.json` and could overwrite UIDs assigned by another, so clients re-downloaded or
+  mixed up messages.
+- A `\Seen` change made on one IMAP connection is now visible to the client's other
+  connections right away, not after the 5-minute folder cache expires.
+- `SELECT` reports `[UNSEEN n]` as the sequence number of the first unseen message (RFC
+  3501), not the number of unseen messages.
+- `INTERNALDATE` uses the IMAP date format (`05-Mar-2026 14:07:09 +0000`).
+- `sessions.json` and `uidmap.json` are written atomically and, on Unix, with mode 0600.
+
+### Changed
+- `imap` and `smtp` take the same listener flags as `serve` (`--imap-port`, `--smtp-port`,
+  `--tls`, ...) instead of `--port`.
+- README rewritten: quick start, comparison table, feature matrix, FAQ and roadmap.
+  Detailed guides moved to `docs/`.
+- `run.sh` messages translated to English.
+
+## [0.1.0] - 2026-09-16
+
+### Added
+- SRP login with TOTP 2FA and guided human-verification (CAPTCHA) via a userscript.
+- Encrypted on-disk session store (XChaCha20-Poly1305) and refresh-token renewal.
+- IMAP4rev1 server: all folders with RFC 6154 roles, PGP-decrypted messages, persistent
+  UIDs, `\Seen` sync.
+- SMTP server: sends to Proton and external recipients with per-recipient packages.
+- Optional self-signed TLS ports, `trust-thunderbird` and `export-cert`.
+- systemd user service installer.
+
+[Unreleased]: https://github.com/zer0bav/thunderbridge/compare/bc11a70...HEAD
