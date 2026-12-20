@@ -1,0 +1,27 @@
+# cargo-deny configuration: https://embarkstudios.github.io/cargo-deny/
+# CI runs `cargo deny check advisories bans sources`.
+
+[advisories]
+# Each ignore needs a reason and should be removed once upstream ships a fix.
+ignore = [
+    # rsa: Marvin attack, timing side channel in RSA decryption. No fixed release
+    # exists. It comes in only through `pgp` (rpgp), which thunderbridge uses to
+    # decrypt Proton keys and messages locally; it never acts as a decryption
+    # oracle reachable from the network. Proton's current keys are Curve25519.
+    { id = "RUSTSEC-2023-0071", reason = "no fixed rsa release; only reached through pgp, local decryption only" },
+    # crypto-bigint 0.5.x: non-constant-time arithmetic. Fixed in 0.7.9, but the
+    # RustCrypto elliptic-curve 0.13 stack that `pgp` depends on is pinned to 0.5.
+    { id = "RUSTSEC-2026-0387", reason = "fixed only in crypto-bigint 0.7; pgp's elliptic-curve 0.13 stack pins 0.5" },
+    # curve25519-dalek 4.x: wrong results in the AVX-512 backend. On 4.1.3 that
+    # backend is only selected when built with a nightly compiler; thunderbridge
+    # builds on stable (CI and releases). ed25519-dalek 2.x pins curve25519-dalek ^4.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend needs nightly on 4.1.3; we build on stable only" },
+]
+
+[bans]
+# Duplicate versions come from pgp/proton-srp pinning different crypto stacks.
+multiple-versions = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
