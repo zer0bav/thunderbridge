@@ -120,10 +120,15 @@ impl Keyring {
 
     /// Encrypts plaintext to the sender's (own) key as armored PGP (draft body).
     pub fn encrypt_to_self(&self, plaintext: &str) -> Result<String, CryptoError> {
+        self.encrypt_bytes_to_self(plaintext.as_bytes())
+    }
+
+    /// Encrypts bytes to the sender's (own) key as armored PGP.
+    pub fn encrypt_bytes_to_self(&self, data: &[u8]) -> Result<String, CryptoError> {
         let key = self.keys.first().ok_or(CryptoError::NoKey)?;
         let pubkey = key.skey.to_public_key();
         let mut rng = rand::thread_rng();
-        let mut builder = MessageBuilder::from_bytes("", plaintext.as_bytes().to_vec())
+        let mut builder = MessageBuilder::from_bytes("", data.to_vec())
             .seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
         // Use the encryption subkey (the primary is often signing-only EdDSA).
         if let Some(sub) = pubkey.public_subkeys.first() {

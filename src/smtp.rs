@@ -129,8 +129,15 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin + Send, B: Backend>(
                 }
                 c.send("354 End data with <CR><LF>.<CR><LF>\r\n").await?;
                 let data = read_data(&mut c).await?;
-                match session.as_ref().unwrap().send(&data, &rcpts).await {
-                    Ok(()) => c.send("250 2.0.0 Message sent\r\n").await?,
+                let acc = session.as_ref().unwrap();
+                match acc.send(&data, &rcpts).await {
+                    Ok(()) => {
+                        // So the client's APPEND of its copy to Sent is not stored twice.
+                        if let Some(k) = crate::backend::sent_key(&data) {
+                            acc.sent_log().record(k);
+                        }
+                        c.send("250 2.0.0 Message sent\r\n").await?
+                    }
                     Err(e) => {
                         eprintln!("SMTP send error: {e}");
                         c.send(&format!("554 5.0.0 send failed: {e}\r\n")).await?;

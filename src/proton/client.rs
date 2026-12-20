@@ -176,6 +176,18 @@ impl Client {
         self.send_auth(rb, None).await
     }
 
+    /// POSTs a multipart form. `form` is called once per attempt, because a multipart body
+    /// cannot be cloned for the auth retry.
+    pub async fn post_multipart<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        form: impl Fn() -> reqwest::multipart::Form,
+    ) -> Result<T, ApiError> {
+        let url = format!("{}{}", self.base, path);
+        self.send_auth_with(|| Some(self.http.post(&url).multipart(form())), None)
+            .await
+    }
+
     /// Sends a request with authentication, transparently refreshing the access token and
     /// replaying once if the server reports it expired (`Code 401`).
     async fn send_auth<T: DeserializeOwned>(
@@ -183,8 +195,16 @@ impl Client {
         rb: RequestBuilder,
         hv: Option<&HvHeaders>,
     ) -> Result<T, ApiError> {
+        self.send_auth_with(|| rb.try_clone(), hv).await
+    }
+
+    async fn send_auth_with<T: DeserializeOwned>(
+        &self,
+        make: impl Fn() -> Option<RequestBuilder>,
+        hv: Option<&HvHeaders>,
+    ) -> Result<T, ApiError> {
         for attempt in 0..2u32 {
-            let req = rb.try_clone().ok_or_else(|| {
+            let req = make().ok_or_else(|| {
                 ApiError::Other("request body not cloneable for auth retry".to_string())
             })?;
             // Capture the token this attempt uses, so a concurrent refresh can be detected.

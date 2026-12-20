@@ -13,6 +13,23 @@ All notable changes to this project are documented here. The format follows
 - A `Backend`/`Account` abstraction between the IMAP/SMTP front-ends and Proton, and a
   test suite (unit tests plus IMAP and SMTP sessions over TCP against the demo backend).
 - CI on Linux, macOS and Windows (fmt, clippy, tests) and a cargo-deny check.
+- Real IMAP IDLE and incremental sync: one task follows Proton's event stream and updates
+  the cached folder listings, so new mail, flag changes and deletions reach idle clients
+  within one poll (20 s), and other connections at their next command.
+- STORE of `\Flagged` (the Starred label) and `\Deleted`, with `+FLAGS`, `-FLAGS`,
+  `FLAGS` and `.SILENT`.
+- EXPUNGE, UID EXPUNGE and CLOSE: messages go to Trash, lose the label, or are deleted for
+  good in Trash, Spam and Drafts.
+- COPY and MOVE (RFC 6851), with UIDPLUS `COPYUID` responses.
+- APPEND (with LITERAL+) into Drafts and other folders, with `APPENDUID`. A copy of a
+  message just sent through the SMTP server is not stored in Sent twice.
+- SEARCH and UID SEARCH: flags, addresses, subject, dates, sizes, sequence and UID sets,
+  `OR`/`NOT`/parentheses, and `HEADER`/`BODY`/`TEXT` (over the newest 300 messages).
+- FETCH of `BODY[HEADER.FIELDS (...)]`, `HEADER.FIELDS.NOT`, `TEXT`, MIME parts
+  (`BODY[2]`, `BODY[2.MIME]`), partial ranges (`<0.2048>`) and a BODYSTRUCTURE built from
+  the message itself.
+- Literals in every command, UNSELECT, SUBSCRIBE/UNSUBSCRIBE, `LIST "" ""`, and folder
+  names in modified UTF-7.
 - `CONTRIBUTING.md`, `SECURITY.md`, issue and pull request templates.
 
 ### Fixed
@@ -37,6 +54,9 @@ All notable changes to this project are documented here. The format follows
   reason each one does not apply (RUSTSEC-2023-0071, RUSTSEC-2026-0387, RUSTSEC-2026-0620).
 
 ### Changed
+- IMAP command lines are only logged with `THUNDERBRIDGE_DEBUG=1`.
+- A FETCH of a message that cannot be downloaded answers `NO` instead of a placeholder
+  body, so the client retries later rather than caching the placeholder.
 - `imap` and `smtp` take the same listener flags as `serve` (`--imap-port`, `--smtp-port`,
   `--tls`, ...) instead of `--port`.
 - README rewritten: quick start, comparison table, feature matrix, FAQ and roadmap.
