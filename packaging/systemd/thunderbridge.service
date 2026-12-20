@@ -1,0 +1,15 @@
+# systemd user unit for packaged installs (/usr/bin/thunderbridge).
+# Enable with: systemctl --user enable --now thunderbridge
+# Serves every account saved with `thunderbridge auth <username>`.
+[Unit]
+Description=thunderbridge ProtonMail bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/thunderbridge serve --tls
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

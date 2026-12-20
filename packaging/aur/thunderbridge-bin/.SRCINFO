@@ -1,0 +1,21 @@
+pkgbase = thunderbridge-bin
+	pkgdesc = Local IMAP/SMTP bridge for ProtonMail that works with free accounts (prebuilt)
+	pkgver = 0.2.0
+	pkgrel = 1
+	url = https://github.com/zer0bav/thunderbridge
+	arch = x86_64
+	arch = aarch64
+	license = MIT
+	depends = gcc-libs
+	depends = glibc
+	optdepends = nss: certutil, for `thunderbridge trust` (Thunderbird certificate trust)
+	provides = thunderbridge
+	conflicts = thunderbridge
+	source = thunderbridge-0.2.0.service::https://raw.githubusercontent.com/zer0bav/thunderbridge/v0.2.0/packaging/systemd/thunderbridge.service
+	sha256sums = SKIP
+	source_x86_64 = thunderbridge-0.2.0-x86_64.tar.xz::https://github.com/zer0bav/thunderbridge/releases/download/v0.2.0/thunderbridge-x86_64-unknown-linux-gnu.tar.xz
+	sha256sums_x86_64 = SKIP
+	source_aarch64 = thunderbridge-0.2.0-aarch64.tar.xz::https://github.com/zer0bav/thunderbridge/releases/download/v0.2.0/thunderbridge-aarch64-unknown-linux-gnu.tar.xz
+	sha256sums_aarch64 = SKIP
+
+pkgname = thunderbridge-bin

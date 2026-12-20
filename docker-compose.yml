@@ -1,0 +1,17 @@
+# docker compose up -d   (log in first: see docs/DOCKER.md)
+services:
+  thunderbridge:
+    image: ghcr.io/zer0bav/thunderbridge:latest
+    container_name: thunderbridge
+    restart: unless-stopped
+    volumes:
+      - thunderbridge:/data
+    ports:
+      # Published on loopback only: the bridge password is the only thing guarding it.
+      - "127.0.0.1:1993:1993"
+      - "127.0.0.1:1465:1465"
+
+volumes:
+  thunderbridge:
+    # The same volume `docker run -v thunderbridge:/data ... auth` writes to.
+    name: thunderbridge

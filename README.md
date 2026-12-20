@@ -7,7 +7,8 @@
 [![CI](https://github.com/zer0bav/thunderbridge/actions/workflows/ci.yml/badge.svg)](https://github.com/zer0bav/thunderbridge/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/rust-2024-orange.svg)
-![Platform](https://img.shields.io/badge/platform-linux-lightgrey.svg)
+![Platform](https://img.shields.io/badge/platform-linux%20%7C%20macos%20%7C%20windows-lightgrey.svg)
+[![Release](https://img.shields.io/github/v/release/zer0bav/thunderbridge?include_prereleases)](https://github.com/zer0bav/thunderbridge/releases)
 
 </div>
 
@@ -26,13 +27,29 @@ locally, and serves your mailbox as an ordinary IMAP/SMTP server on `127.0.0.1`.
 > thunderbridge is an independent project. It is **not affiliated with or endorsed by
 > Proton AG**. It uses Proton's unofficial web API, which can change without notice.
 
-## Quick start
+## Install
+
+| Where | How |
+|-------|-----|
+| Linux, macOS | `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/zer0bav/thunderbridge/releases/latest/download/thunderbridge-installer.sh \| sh` |
+| Windows (PowerShell) | `irm https://github.com/zer0bav/thunderbridge/releases/latest/download/thunderbridge-installer.ps1 \| iex` |
+| Homebrew | `brew install zer0bav/tap/thunderbridge` |
+| Arch Linux (AUR) | `yay -S thunderbridge-bin` or `thunderbridge-git` |
+| Docker | `ghcr.io/zer0bav/thunderbridge`, see [docs/DOCKER.md](docs/DOCKER.md) |
+| Cargo (Rust ≥ 1.88) | `cargo install thunderbridge` |
+| Prebuilt archives | [GitHub Releases](https://github.com/zer0bav/thunderbridge/releases) |
+
+Or build from source:
 
 ```sh
 git clone https://github.com/zer0bav/thunderbridge && cd thunderbridge
-cargo build --release
+cargo build --release      # the binary is target/release/thunderbridge
+```
 
-./target/release/thunderbridge setup <proton-username>
+## Quick start
+
+```sh
+thunderbridge setup <proton-username>
 ```
 
 `setup` logs in (and prints your bridge password), trusts the local TLS certificate in
@@ -114,7 +131,7 @@ wall, and at people who want a small, auditable Rust codebase.
 | Attachments (receive and send), exact BODYSTRUCTURE         | ✅ |
 | STARTTLS; SMTP SIZE / 8BITMIME                              | ✅ |
 | Several accounts in one bridge                              | ✅ |
-| Prebuilt binaries, AUR, Docker, crates.io                   | 🚧 |
+| Prebuilt binaries, Homebrew, AUR, Docker, crates.io         | ✅ |
 
 See the [roadmap](#roadmap) and the issues labelled
 [`good first issue`](https://github.com/zer0bav/thunderbridge/labels/good%20first%20issue)
@@ -199,7 +216,7 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md).
 - [x] Attachments, STARTTLS, several accounts in one bridge
 - [x] A `demo` mode with a fake mailbox, for trying the bridge without an account
 - [x] macOS (launchd, Keychain) and Windows (Task Scheduler, cert store) support
-- [ ] Prebuilt binaries, Homebrew, AUR, Docker image, `cargo install`
+- [x] Prebuilt binaries, Homebrew, AUR, Docker image, `cargo install`
 
 ## Contributing
 

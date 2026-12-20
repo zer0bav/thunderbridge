@@ -27,7 +27,11 @@ use proton::client::ApiError;
 use proton::{Client, humanverify};
 
 #[derive(Parser)]
-#[command(name = "thunderbridge", about = "ProtonMail ↔ Thunderbird bridge")]
+#[command(
+    name = "thunderbridge",
+    version,
+    about = "ProtonMail ↔ Thunderbird bridge"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,

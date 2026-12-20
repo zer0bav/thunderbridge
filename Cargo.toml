@@ -1,10 +1,13 @@
 [package]
 name = "thunderbridge"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
+rust-version = "1.88"
 description = "A local IMAP/SMTP bridge for ProtonMail, so any standard mail client can use a Proton account."
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/zer0bav/thunderbridge"
+exclude = [".github/", "tools/", "packaging/", "docs/assets/", "run.sh", "Dockerfile", "docker-compose.yml", ".dockerignore", "dist-workspace.toml"]
 keywords = ["protonmail", "imap", "smtp", "email", "bridge"]
 categories = ["email", "command-line-utilities"]
 
@@ -32,3 +35,8 @@ tokio = { version = "1.53.1", features = ["full"] }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "logging", "tls12"] }
 url = "2.5.8"
 zeroize = "1.9.0"
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
