@@ -7,6 +7,7 @@
 mod backend;
 mod imap;
 mod mime;
+mod platform;
 mod proton;
 mod session;
 mod smtp;
@@ -70,17 +71,35 @@ enum Command {
         #[command(flatten)]
         listen: Listen,
     },
-    /// Install and enable the systemd user service (starts automatically at login).
+    /// Run the bridge at login: a systemd user service (Linux), a launchd agent (macOS)
+    /// or a scheduled task (Windows).
     InstallService {
         /// Accounts to serve (default: every saved session at start-up).
         usernames: Vec<String>,
         /// Also open TLS ports.
         #[arg(long)]
         tls: bool,
+        /// Print what would be done, change nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
-    /// Trust the bridge's self-signed TLS certificate in Thunderbird (NSS), so the
-    /// SSL/TLS ports connect without a certificate error. Quit Thunderbird first.
-    TrustThunderbird,
+    /// Trust the bridge's self-signed TLS certificate in Thunderbird, so the SSL/TLS
+    /// ports connect without a certificate error. Quit Thunderbird first.
+    #[command(alias = "trust-thunderbird")]
+    Trust {
+        /// Print what would be done, change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// First-time setup: log in, trust the certificate, run the bridge at login, and
+    /// print the mail client settings.
+    Setup {
+        /// ProtonMail username (asked for when missing).
+        username: Option<String>,
+        /// Skip installing the login service.
+        #[arg(long)]
+        no_service: bool,
+    },
     /// Write a PEM copy of the self-signed TLS certificate (to trust in other clients).
     ExportCert {
         /// Output path for the PEM file (default: next to the DER cert).
@@ -119,8 +138,16 @@ async fn main() {
         Command::Smtp { usernames, listen } => run_proton(usernames, listen, false, true).await,
         Command::Serve { usernames, listen } => run_proton(usernames, listen, true, true).await,
         Command::Demo { listen } => cmd_demo(listen).await,
-        Command::InstallService { usernames, tls } => cmd_install_service(&usernames, tls),
-        Command::TrustThunderbird => cmd_trust_thunderbird(),
+        Command::InstallService {
+            usernames,
+            tls,
+            dry_run,
+        } => cmd_install_service(&usernames, tls, dry_run),
+        Command::Trust { dry_run } => cmd_trust(dry_run),
+        Command::Setup {
+            username,
+            no_service,
+        } => cmd_setup(username, no_service).await,
         Command::ExportCert { out } => cmd_export_cert(out),
     };
     if let Err(e) = result {
@@ -129,91 +156,114 @@ async fn main() {
     }
 }
 
-/// Writes and enables the systemd user service.
-fn cmd_install_service(usernames: &[String], tls: bool) -> anyhow::Result<()> {
+/// Installs the login service for this OS.
+fn cmd_install_service(usernames: &[String], tls: bool, dry_run: bool) -> anyhow::Result<()> {
     let exe = std::env::current_exe()?;
-    let dirs =
-        directories::BaseDirs::new().ok_or_else(|| anyhow::anyhow!("home directory not found"))?;
-    let unit_dir = dirs.config_dir().join("systemd/user");
-    std::fs::create_dir_all(&unit_dir)?;
-    let unit_path = unit_dir.join("thunderbridge.service");
-
-    let tls_flag = if tls { " --tls" } else { "" };
-    let users: String = usernames.iter().map(|u| format!(" {u}")).collect();
-    let unit = format!(
-        "[Unit]\n\
-         Description=thunderbridge ProtonMail bridge\n\
-         After=network-online.target\n\
-         Wants=network-online.target\n\n\
-         [Service]\n\
-         ExecStart={exe} serve{users}{tls_flag}\n\
-         Restart=on-failure\n\
-         RestartSec=5\n\n\
-         [Install]\n\
-         WantedBy=default.target\n",
-        exe = exe.display(),
+    let mut args = usernames.to_vec();
+    if tls {
+        args.push("--tls".into());
+    }
+    let plan = platform::service_plan(&exe, &args)?;
+    if dry_run {
+        plan.print();
+        return Ok(());
+    }
+    plan.apply()?;
+    println!("✓ thunderbridge now starts at login.");
+    for n in &plan.notes {
+        println!("\n{n}");
+    }
+    println!(
+        "\nThe service runs this binary ({}). After you replace it, restart the service.",
+        exe.display()
     );
-    std::fs::write(&unit_path, unit)?;
-    println!("✓ Service written: {}", unit_path.display());
-    println!("\nTo enable it:");
-    println!("  systemctl --user daemon-reload");
-    println!("  systemctl --user enable --now thunderbridge");
-    println!("\nStatus: systemctl --user status thunderbridge");
-    println!("Logs:   journalctl --user -u thunderbridge -f");
     Ok(())
 }
 
-/// Trusts the self-signed TLS certificate in every local Thunderbird profile.
-///
-/// Thunderbird's account-setup wizard rejects a self-signed cert outright ("Can't find
-/// a server") instead of offering the security-exception dialog, so the reliable fix is
-/// to import the cert into each profile's NSS store (`cert9.db`) with CA+peer SSL trust.
-fn cmd_trust_thunderbird() -> anyhow::Result<()> {
-    if !certutil_available() {
+/// Trusts the self-signed TLS certificate for every local Thunderbird profile.
+fn cmd_trust(dry_run: bool) -> anyhow::Result<()> {
+    let profiles = platform::thunderbird_profiles();
+    let no_profile = format!(
+        "no Thunderbird profile found (looked in {}). Start Thunderbird once so it creates \
+         a profile, then re-run.",
+        platform::profile_roots_text()
+    );
+    if dry_run {
+        let cert =
+            tls::cert_der_location().ok_or_else(|| anyhow::anyhow!("no config directory"))?;
+        platform::trust_plan(&cert, &profiles)?.print();
+        if profiles.is_empty() {
+            println!("note: {no_profile}");
+        }
+        return Ok(());
+    }
+    if profiles.is_empty() {
+        anyhow::bail!(no_profile);
+    }
+    let cert = tls::cert_der_path()?;
+    let plan = platform::trust_plan(&cert, &profiles)?;
+    if cfg!(target_os = "linux") && !certutil_available() {
         anyhow::bail!(
             "`certutil` not found — install the NSS tools and re-run:\n  \
              Arch: sudo pacman -S nss   Debian/Ubuntu: sudo apt install libnss3-tools   Fedora: sudo dnf install nss-tools"
         );
     }
-    let cert = tls::cert_der_path()?;
-    let profiles = thunderbird_profiles();
-    if profiles.is_empty() {
-        anyhow::bail!(
-            "no Thunderbird profile found (looked under ~/.thunderbird, ~/.config/thunderbird, \
-             and the Flatpak path). Start Thunderbird once so it creates a profile, then re-run."
-        );
-    }
-    if thunderbird_running() {
+    if platform::thunderbird_running() {
         println!(
-            "⚠  Thunderbird looks like it is running. Quit it completely first — NSS may otherwise overwrite this change."
+            "⚠  Thunderbird looks like it is running. Quit it completely first, or it may overwrite this change."
         );
     }
-    const NICK: &str = "thunderbridge (local)";
-    let mut trusted = 0usize;
-    for p in &profiles {
-        let db = format!("sql:{}", p.display());
-        // Drop any stale entry (ignore failure), then add with CA+peer SSL trust.
-        let _ = std::process::Command::new("certutil")
-            .args(["-D", "-d", &db, "-n", NICK])
-            .output();
-        let status = std::process::Command::new("certutil")
-            .args(["-A", "-d", &db, "-n", NICK, "-t", "CP,,", "-i"])
-            .arg(&cert)
-            .status()?;
-        if status.success() {
-            println!("✓ trusted in {}", p.display());
-            trusted += 1;
-        } else {
-            eprintln!("✗ could not import into {}", p.display());
-        }
+    for n in &plan.notes {
+        println!("{n}");
     }
-    if trusted == 0 {
-        anyhow::bail!("failed to trust the certificate in any profile");
-    }
+    plan.apply()?;
     println!(
-        "\n✓ Done ({trusted} profile(s)). Start Thunderbird and use the TLS ports:\n  \
-         IMAP 127.0.0.1:1993 (SSL/TLS)   SMTP 127.0.0.1:1465 (SSL/TLS)"
+        "✓ Trusted for {} Thunderbird profile(s). Use the TLS ports:\n  \
+         IMAP 127.0.0.1:1993 (SSL/TLS)   SMTP 127.0.0.1:1465 (SSL/TLS)",
+        profiles.len()
     );
+    Ok(())
+}
+
+/// `auth`, `trust` and `install-service` in one go, then the client settings.
+async fn cmd_setup(username: Option<String>, no_service: bool) -> anyhow::Result<()> {
+    let username = match username {
+        Some(u) => u,
+        None => prompt_line("ProtonMail username: ")?,
+    };
+    if username.is_empty() {
+        anyhow::bail!("no username given");
+    }
+
+    println!("\n[1/3] Log in");
+    if store::list_usernames()?.contains(&username) {
+        println!(
+            "A session for {username} is already saved; keeping it (use `thunderbridge auth \
+             {username}` to log in again and get a new bridge password)."
+        );
+    } else {
+        cmd_auth(&username).await?;
+    }
+
+    println!("\n[2/3] Trust the TLS certificate");
+    if let Err(e) = cmd_trust(false) {
+        println!("⚠  skipped: {e}");
+        println!("   You can run `thunderbridge trust` later, or use the plain ports.");
+    }
+
+    println!("\n[3/3] Run at login");
+    if no_service {
+        println!("skipped (--no-service). Start the bridge with: thunderbridge serve --tls");
+    } else if let Err(e) = cmd_install_service(&[], true, false) {
+        println!("⚠  could not install the service: {e}");
+        println!("   Start the bridge with: thunderbridge serve --tls");
+    }
+
+    println!("\nMail client settings:");
+    println!("  IMAP  127.0.0.1  port 1993  SSL/TLS   (or 1143 STARTTLS)");
+    println!("  SMTP  127.0.0.1  port 1465  SSL/TLS   (or 1025 STARTTLS)");
+    println!("  Username  {username}");
+    println!("  Password  the bridge password printed when you logged in");
     Ok(())
 }
 
@@ -229,7 +279,7 @@ fn cmd_export_cert(out: Option<String>) -> anyhow::Result<()> {
     println!("  (DER original:           {})", der_path.display());
     println!(
         "\nImport it as a trusted certificate in your mail client to use the TLS ports without a warning.\n\
-         Thunderbird: `thunderbridge trust-thunderbird` does this automatically."
+         Thunderbird: `thunderbridge trust` does this automatically."
     );
     Ok(())
 }
@@ -240,40 +290,6 @@ fn certutil_available() -> bool {
         .arg("-H")
         .output()
         .is_ok()
-}
-
-/// Best-effort check for a running Thunderbird (via `pgrep`); false if `pgrep` is absent.
-fn thunderbird_running() -> bool {
-    std::process::Command::new("pgrep")
-        .args(["-x", "thunderbird"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
-/// Finds Thunderbird profile directories (any dir containing `prefs.js`) across the
-/// standard and Flatpak locations.
-fn thunderbird_profiles() -> Vec<std::path::PathBuf> {
-    let mut roots: Vec<std::path::PathBuf> = Vec::new();
-    if let Some(dirs) = directories::BaseDirs::new() {
-        let home = dirs.home_dir();
-        roots.push(home.join(".thunderbird"));
-        roots.push(home.join(".config/thunderbird"));
-        roots.push(home.join(".var/app/org.mozilla.Thunderbird/.thunderbird"));
-    }
-    let mut profiles = Vec::new();
-    for root in roots {
-        let Ok(entries) = std::fs::read_dir(&root) else {
-            continue;
-        };
-        for e in entries.flatten() {
-            let path = e.path();
-            if path.is_dir() && path.join("prefs.js").exists() {
-                profiles.push(path);
-            }
-        }
-    }
-    profiles
 }
 
 /// Serves the stored Proton sessions of `usernames` (all of them when empty).

@@ -38,6 +38,15 @@ All notable changes to this project are documented here. The format follows
 - STARTTLS on the plaintext IMAP and SMTP ports when `--tls` loads a certificate.
 - SMTP `SIZE` (25 MiB), `8BITMIME`, `ENHANCEDSTATUSCODES` and `PIPELINING`. 8-bit message
   bodies pass through unchanged.
+- macOS and Windows: `install-service` installs a launchd agent (macOS) or a logon
+  scheduled task (Windows), and `trust` adds the certificate to the login keychain or the
+  user's Root store and turns on `security.enterprise_roots.enabled` in each Thunderbird
+  profile. Linux keeps the systemd user service and NSS import, and now also finds Snap
+  profiles.
+- `thunderbridge setup`: log in, trust the certificate and install the login service in
+  one go, then print the mail client settings.
+- `--dry-run` for `install-service` and `trust` prints the files and commands instead of
+  changing anything. CI runs both on Linux, macOS and Windows.
 - Several accounts in one bridge: `serve`, `imap` and `smtp` take any number of usernames
   and, with none, serve every saved session. The bridge password picks the account, and
   each account keeps its own UID map (`uidmap-<user>.json`).
@@ -65,6 +74,9 @@ All notable changes to this project are documented here. The format follows
   reason each one does not apply (RUSTSEC-2023-0071, RUSTSEC-2026-0387, RUSTSEC-2026-0620).
 
 ### Changed
+- `trust-thunderbird` is now `trust` (the old name still works).
+- `install-service` on Linux runs `systemctl --user daemon-reload` and
+  `enable --now thunderbridge` itself.
 - IMAP command lines are only logged with `THUNDERBRIDGE_DEBUG=1`.
 - `install-service` takes optional usernames; without them the service serves every saved
   session. Serving a single account carries over the old `uidmap.json`, so the mail client

@@ -37,6 +37,15 @@ fn load_or_generate() -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
     Ok((cert_der, key_der))
 }
 
+/// Where the self-signed certificate (DER) is or will be, without creating anything.
+pub fn cert_der_location() -> Option<PathBuf> {
+    Some(
+        directories::ProjectDirs::from("", "", "thunderbridge")?
+            .config_dir()
+            .join("tls-cert.der"),
+    )
+}
+
 /// Path to the self-signed certificate (DER), generating it on first call.
 pub fn cert_der_path() -> anyhow::Result<PathBuf> {
     let d = config_dir().ok_or_else(|| anyhow::anyhow!("no config directory"))?;

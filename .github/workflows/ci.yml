@@ -28,6 +28,9 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+      # What install-service and trust would do on this OS (nothing is changed).
+      - run: cargo run --locked -q -- install-service --tls --dry-run
+      - run: cargo run --locked -q -- trust --dry-run
 
   audit:
     name: cargo-deny
