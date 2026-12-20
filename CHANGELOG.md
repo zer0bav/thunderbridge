@@ -29,6 +29,13 @@ All notable changes to this project are documented here. The format follows
 - `INTERNALDATE` uses the IMAP date format (`05-Mar-2026 14:07:09 +0000`).
 - `sessions.json` and `uidmap.json` are written atomically and, on Unix, with mode 0600.
 
+### Security
+- Updated dependencies with published advisories: rustls 0.23.49, rustls-webpki 0.103.17,
+  webpki-roots 1.0.12, tokio 1.54.2, serde_json 1.0.157, url 2.5.9, cookie 0.18.4 and
+  ctutils 0.4.9.
+- `deny.toml` records three advisories that have no fix reachable through `pgp`, with the
+  reason each one does not apply (RUSTSEC-2023-0071, RUSTSEC-2026-0387, RUSTSEC-2026-0620).
+
 ### Changed
 - `imap` and `smtp` take the same listener flags as `serve` (`--imap-port`, `--smtp-port`,
   `--tls`, ...) instead of `--port`.

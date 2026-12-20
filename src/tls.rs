@@ -59,11 +59,16 @@ pub fn cert_pem() -> anyhow::Result<String> {
 }
 
 pub fn acceptor() -> anyhow::Result<TlsAcceptor> {
-    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    // rustls deprecates the ring provider because it lacks post-quantum key
+    // exchange. This listener serves local mail clients only, and ring keeps the
+    // build free of a C/CMake toolchain (aws-lc-rs) on every platform.
+    #[allow(deprecated)]
+    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
     let (cert_der, key_der) = load_or_generate()?;
     let certs = vec![CertificateDer::from(cert_der)];
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der));
-    let config = ServerConfig::builder()
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
     Ok(TlsAcceptor::from(Arc::new(config)))
