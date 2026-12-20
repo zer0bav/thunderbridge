@@ -85,7 +85,8 @@ impl Client {
         username: &str,
         hv: Option<&HvHeaders>,
     ) -> Result<AuthInfo, ApiError> {
-        self.post_json("/auth/info", &AuthInfoReq { username }, hv).await
+        self.post_json("/auth/info", &AuthInfoReq { username }, hv)
+            .await
     }
 
     /// Fetches `/auth/info` and produces the SRP client proof.
@@ -151,11 +152,7 @@ impl Client {
     /// Obtains a new access token via the refresh token (captcha-free session renewal).
     /// Also seeds the transport's refresh token so later access-token expiries are
     /// renewed transparently on a 401.
-    pub async fn auth_refresh(
-        &mut self,
-        uid: &str,
-        refresh_token: &str,
-    ) -> Result<Auth, ApiError> {
+    pub async fn auth_refresh(&mut self, uid: &str, refresh_token: &str) -> Result<Auth, ApiError> {
         self.set_uid(uid.to_string());
         let auth = self.refresh_request(uid, refresh_token).await?;
         self.set_session(auth.uid.clone(), auth.access_token.clone());

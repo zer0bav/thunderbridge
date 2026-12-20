@@ -1,54 +1,54 @@
 #!/usr/bin/env bash
 #
-# thunderbridge çalıştırma scripti.
+# thunderbridge helper script.
 #
-# Kullanım:
-#   ./run.sh auth <proton-kullanıcı-adı>    # ilk kurulum / yeniden giriş (bir kez)
-#   ./run.sh <proton-kullanıcı-adı>         # IMAP+SMTP sunucusunu TLS ile başlat
+# Usage:
+#   ./run.sh auth <proton-username>    # first login / re-login (once)
+#   ./run.sh <proton-username>         # start IMAP+SMTP with TLS
 #
-# İlk giriş sırasında Proton "human verification" (CAPTCHA) isteyebilir; tarayıcıda
-# verify.proton.me açılır. Ya userscript'i (tools/proton-hv-capture.user.js) kur, ya da
-# aşağıdaki konsol JS'ini kullan; token'ı otomatik gönderemezse çözülen token'ı
-# terminaldeki "> " istemine yapıştır.
+# On first login Proton may ask for human verification (CAPTCHA) and open
+# verify.proton.me in your browser. Install the userscript
+# (tools/proton-hv-capture.user.js) or use the console snippet in docs/CAPTCHA.md;
+# if the token cannot be sent automatically, paste it at the "> " prompt.
 
 set -euo pipefail
 
-# Script nerede olursa olsun proje köküne geç.
+# Work from the project root, wherever the script is called from.
 cd "$(dirname "$0")"
 
-BIN=./target/release/thunderbridge
+BIN="${CARGO_TARGET_DIR:-./target}/release/thunderbridge"
 
-echo "[thunderbridge] release derleniyor..."
+echo "[thunderbridge] building release binary..."
 cargo build --release
 
-# --- auth modu: ./run.sh auth <kullanıcı> ---
+# --- auth mode: ./run.sh auth <user> ---
 if [[ "${1:-}" == "auth" ]]; then
   USER="${2:-}"
   if [[ -z "$USER" ]]; then
-    echo "kullanım: ./run.sh auth <proton-kullanıcı-adı>" >&2
+    echo "usage: ./run.sh auth <proton-username>" >&2
     exit 1
   fi
-  echo "[thunderbridge] giriş yapılıyor: $USER"
+  echo "[thunderbridge] logging in: $USER"
   exec "$BIN" auth "$USER"
 fi
 
-# --- serve modu: ./run.sh <kullanıcı> ---
+# --- serve mode: ./run.sh <user> ---
 USER="${1:-}"
 if [[ -z "$USER" ]]; then
-  echo "kullanım:" >&2
-  echo "  ./run.sh auth <proton-kullanıcı-adı>   # ilk kez / yeniden giriş" >&2
-  echo "  ./run.sh <proton-kullanıcı-adı>        # sunucuyu TLS ile başlat" >&2
+  echo "usage:" >&2
+  echo "  ./run.sh auth <proton-username>   # first time / re-login" >&2
+  echo "  ./run.sh <proton-username>        # start the bridge with TLS" >&2
   exit 1
 fi
 
-cat <<EOF
-[thunderbridge] TLS ile başlatılıyor. Thunderbird ayarları:
-  IMAP  (STARTTLS yok, düz):  127.0.0.1:1143
-  IMAPS (SSL/TLS):            127.0.0.1:1993
-  SMTP  (düz):                127.0.0.1:1025
-  SMTPS (SSL/TLS):            127.0.0.1:1465
-  Parola: 'auth' çıktısındaki BRIDGE PASSWORD (Proton parolan değil).
-Durdurmak için Ctrl+C.
-EOF
+cat <<INFO
+[thunderbridge] starting with TLS. Mail client settings:
+  IMAP  (plain):    127.0.0.1:1143
+  IMAPS (SSL/TLS):  127.0.0.1:1993
+  SMTP  (plain):    127.0.0.1:1025
+  SMTPS (SSL/TLS):  127.0.0.1:1465
+  Password: the BRIDGE PASSWORD printed by 'auth' (not your Proton password).
+Press Ctrl+C to stop.
+INFO
 
 exec "$BIN" serve "$USER" --tls

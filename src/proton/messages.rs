@@ -87,9 +87,8 @@ impl Client {
             #[serde(rename = "Messages", default)]
             messages: Vec<Message>,
         }
-        let path = format!(
-            "/messages?Label={label}&Page={page}&PageSize={page_size}&Sort=Time&Desc=1"
-        );
+        let path =
+            format!("/messages?Label={label}&Page={page}&PageSize={page_size}&Sort=Time&Desc=1");
         let r: R = self.get_json(&path).await?;
         Ok((r.total, r.messages))
     }

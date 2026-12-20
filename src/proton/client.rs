@@ -12,9 +12,9 @@
 
 use std::sync::Mutex;
 
-use reqwest::{header, Client as HttpClient, RequestBuilder};
-use serde::de::DeserializeOwned;
+use reqwest::{Client as HttpClient, RequestBuilder, header};
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::auth::Auth;
@@ -22,8 +22,7 @@ use super::auth::Auth;
 pub const API_BASE: &str = "https://mail.proton.me/api";
 pub const APP_VERSION: &str = "Other";
 pub const API_VERSION: &str = "3";
-const USER_AGENT: &str =
-    "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0";
+const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0";
 
 /// Human-verification headers to attach to a request on resubmission.
 #[derive(Debug, Clone)]
@@ -220,7 +219,10 @@ impl Client {
         let resp = rb.send().await?;
         let text = resp.text().await?;
         serde_json::from_str(&text).map_err(|e| {
-            ApiError::Other(format!("invalid JSON response: {e}; body={}", truncate(&text)))
+            ApiError::Other(format!(
+                "invalid JSON response: {e}; body={}",
+                truncate(&text)
+            ))
         })
     }
 
@@ -231,7 +233,11 @@ impl Client {
 
         let (cur_token, uid, refresh) = {
             let a = self.auth.lock().unwrap();
-            (a.access_token.clone(), a.uid.clone(), a.refresh_token.clone())
+            (
+                a.access_token.clone(),
+                a.uid.clone(),
+                a.refresh_token.clone(),
+            )
         };
         // Someone else refreshed between our 401 and acquiring the lock — just retry.
         if cur_token != stale {

@@ -2,9 +2,9 @@
 //! rotation -> fetch user/addresses/key-salts -> unlock the PGP keyring.
 //! The IMAP/SMTP servers use this to obtain a ready-to-use Proton context.
 
+use crate::proton::Client;
 use crate::proton::crypto::Keyring;
 use crate::proton::mail::Address;
-use crate::proton::Client;
 use crate::store::{self, CachedSession};
 
 #[allow(dead_code)] // cached/bridge_password kept for future reuse

@@ -20,6 +20,9 @@ pub struct FolderUids {
 pub struct UidStore {
     /// labelID → folder UID state.
     pub folders: HashMap<String, FolderUids>,
+    /// Where `save` writes; `None` keeps the map in memory only (demo mode, tests).
+    #[serde(skip)]
+    path: Option<std::path::PathBuf>,
 }
 
 fn path() -> Option<std::path::PathBuf> {
@@ -30,21 +33,30 @@ fn path() -> Option<std::path::PathBuf> {
 }
 
 impl UidStore {
+    /// Loads the persistent map from the config directory.
     pub fn load() -> Self {
         let Some(p) = path() else {
             return Self::default();
         };
-        match std::fs::read_to_string(&p) {
+        let mut store: Self = match std::fs::read_to_string(&p) {
             Ok(s) if !s.trim().is_empty() => serde_json::from_str(&s).unwrap_or_default(),
             _ => Self::default(),
-        }
+        };
+        store.path = Some(p);
+        store
+    }
+
+    /// A map that is never written to disk.
+    pub fn in_memory() -> Self {
+        Self::default()
     }
 
     pub fn save(&self) {
-        if let Some(p) = path()
-            && let Ok(s) = serde_json::to_string(self) {
-                let _ = std::fs::write(&p, s);
-            }
+        if let Some(p) = &self.path
+            && let Ok(s) = serde_json::to_string(self)
+        {
+            let _ = crate::store::write_private(p, s.as_bytes());
+        }
     }
 
     /// Returns a folder's UIDVALIDITY (deterministically assigned on first call).
@@ -83,4 +95,40 @@ fn fnv1a(s: &str) -> u32 {
         h = h.wrapping_mul(0x0100_0193);
     }
     h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uids_are_stable_and_increasing() {
+        let mut s = UidStore::in_memory();
+        assert_eq!(s.uidnext("0"), 1);
+        let a = s.uid_for("0", "msg-a");
+        let b = s.uid_for("0", "msg-b");
+        assert_eq!((a, b), (1, 2));
+        assert_eq!(s.uid_for("0", "msg-a"), 1, "same message keeps its UID");
+        assert_eq!(s.uidnext("0"), 3);
+    }
+
+    #[test]
+    fn folders_are_independent() {
+        let mut s = UidStore::in_memory();
+        s.uid_for("0", "x");
+        assert_eq!(s.uid_for("7", "x"), 1);
+        assert_ne!(s.uidvalidity("0"), s.uidvalidity("7"));
+        assert_eq!(s.uidvalidity("0"), s.uidvalidity("0"));
+        assert_ne!(s.uidvalidity("0"), 0);
+    }
+
+    #[test]
+    fn round_trips_through_json() {
+        let mut s = UidStore::in_memory();
+        s.uid_for("0", "x");
+        let json = serde_json::to_string(&s).unwrap();
+        let mut back: UidStore = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.uid_for("0", "x"), 1);
+        assert_eq!(back.uid_for("0", "y"), 2);
+    }
 }

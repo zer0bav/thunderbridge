@@ -5,9 +5,11 @@
 //! address keys are unlocked via the `Token` field (encrypted to the user key). On
 //! older accounts the address key is unlocked directly with the bcrypt-derived password.
 
-use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
-use pgp::composed::{ArmorOptions, Deserializable, Message, MessageBuilder, SignedPublicKey, SignedSecretKey};
+use base64::engine::general_purpose::STANDARD as B64;
+use pgp::composed::{
+    ArmorOptions, Deserializable, Message, MessageBuilder, SignedPublicKey, SignedSecretKey,
+};
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::crypto::sym::SymmetricKeyAlgorithm;
 use pgp::packet::PublicKeyEncryptedSessionKey;
@@ -54,7 +56,12 @@ impl Keyring {
         salts: &[KeySalt],
         mailbox_password: &str,
     ) -> Result<Self, CryptoError> {
-        let salt_for = |id: &str| salts.iter().find(|s| s.id == id).and_then(|s| s.salt.clone());
+        let salt_for = |id: &str| {
+            salts
+                .iter()
+                .find(|s| s.id == id)
+                .and_then(|s| s.salt.clone())
+        };
 
         // The user's primary key (address key tokens are encrypted to it).
         let user_key = user
@@ -116,9 +123,8 @@ impl Keyring {
         let key = self.keys.first().ok_or(CryptoError::NoKey)?;
         let pubkey = key.skey.to_public_key();
         let mut rng = rand::thread_rng();
-        let mut builder =
-            MessageBuilder::from_bytes("", plaintext.as_bytes().to_vec())
-                .seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
+        let mut builder = MessageBuilder::from_bytes("", plaintext.as_bytes().to_vec())
+            .seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
         // Use the encryption subkey (the primary is often signing-only EdDSA).
         if let Some(sub) = pubkey.public_subkeys.first() {
             builder.encrypt_to_key(&mut rng, sub)
@@ -141,8 +147,8 @@ impl Keyring {
         let sk = sym.new_session_key(&mut rng);
         let sk_bytes = sk.as_ref().to_vec();
 
-        let mut builder = MessageBuilder::from_bytes("", plaintext.as_bytes().to_vec())
-            .seipd_v1(&mut rng, sym);
+        let mut builder =
+            MessageBuilder::from_bytes("", plaintext.as_bytes().to_vec()).seipd_v1(&mut rng, sym);
         builder
             .set_session_key(sk)
             .map_err(|e| CryptoError::Pgp(e.to_string()))?;
@@ -158,7 +164,6 @@ impl Keyring {
             .map_err(|e| CryptoError::Pgp(e.to_string()))?;
         Ok((B64.encode(&bytes), sk_bytes))
     }
-
 }
 
 /// Encrypts the session key as a PKESK for a recipient's armored public key (base64 packet).
@@ -181,7 +186,9 @@ pub fn pkesk_for_recipient(
     .map_err(|e| CryptoError::Pgp(e.to_string()))?;
     let packet = frame_packet(
         1,
-        &pkesk.to_bytes().map_err(|e| CryptoError::Pgp(e.to_string()))?,
+        &pkesk
+            .to_bytes()
+            .map_err(|e| CryptoError::Pgp(e.to_string()))?,
     );
     Ok(B64.encode(&packet))
 }
@@ -210,8 +217,8 @@ fn decrypt_to_string(
     pw: &Password,
     skey: &SignedSecretKey,
 ) -> Result<String, CryptoError> {
-    let (m, _) = Message::from_armor(armored.as_bytes())
-        .map_err(|e| CryptoError::Pgp(e.to_string()))?;
+    let (m, _) =
+        Message::from_armor(armored.as_bytes()).map_err(|e| CryptoError::Pgp(e.to_string()))?;
     let mut dec = m
         .decrypt(pw, skey)
         .map_err(|e| CryptoError::Pgp(e.to_string()))?;
@@ -219,8 +226,8 @@ fn decrypt_to_string(
         return Ok(s);
     }
     // May be compressed: decrypt again + decompress.
-    let (m2, _) = Message::from_armor(armored.as_bytes())
-        .map_err(|e| CryptoError::Pgp(e.to_string()))?;
+    let (m2, _) =
+        Message::from_armor(armored.as_bytes()).map_err(|e| CryptoError::Pgp(e.to_string()))?;
     let mut dec2 = m2
         .decrypt(pw, skey)
         .map_err(|e| CryptoError::Pgp(e.to_string()))?

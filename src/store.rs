@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
-use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use serde::{Deserialize, Serialize};
@@ -64,8 +64,8 @@ impl CachedSession {
 }
 
 fn store_path() -> Result<PathBuf, StoreError> {
-    let dirs = directories::ProjectDirs::from("", "", "thunderbridge")
-        .ok_or(StoreError::NoConfigDir)?;
+    let dirs =
+        directories::ProjectDirs::from("", "", "thunderbridge").ok_or(StoreError::NoConfigDir)?;
     let dir = dirs.config_dir().to_path_buf();
     fs::create_dir_all(&dir)?;
     Ok(dir.join("sessions.json"))
@@ -84,12 +84,31 @@ fn read_all() -> Result<HashMap<String, String>, StoreError> {
 fn write_all(map: &HashMap<String, String>) -> Result<(), StoreError> {
     let path = store_path()?;
     let data = serde_json::to_string_pretty(map)?;
-    fs::write(&path, data)?;
+    write_private(&path, data.as_bytes())?;
     Ok(())
 }
 
-/// Encrypts the session with the given 32-byte key and writes it to disk.
-fn store_blob(username: &str, session: &CachedSession, key: &[u8; 32]) -> Result<(), StoreError> {
+/// Writes `data` atomically (temp file + rename, so a crash or a concurrent token rotation
+/// never leaves a half-written store) and, on Unix, readable by the owner only.
+pub(crate) fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&tmp, path)
+}
+
+/// Encrypts a session with a 32-byte key: `nonce (24 bytes) || XChaCha20-Poly1305 ciphertext`.
+fn seal(session: &CachedSession, key: &[u8; 32]) -> Result<Vec<u8>, StoreError> {
     let mut nonce_bytes = [0u8; NONCE_LEN];
     getrandom::fill(&mut nonce_bytes).map_err(|_| StoreError::Decrypt)?;
 
@@ -104,17 +123,32 @@ fn store_blob(username: &str, session: &CachedSession, key: &[u8; 32]) -> Result
     let mut blob = Vec::with_capacity(NONCE_LEN + ciphertext.len());
     blob.extend_from_slice(&nonce_bytes);
     blob.extend_from_slice(&ciphertext);
+    Ok(blob)
+}
 
+/// Decrypts a blob made by [`seal`].
+fn unseal(blob: &[u8], key: &[u8]) -> Result<CachedSession, StoreError> {
+    if blob.len() <= NONCE_LEN {
+        return Err(StoreError::Decrypt);
+    }
+    let cipher = XChaCha20Poly1305::new_from_slice(key).map_err(|_| StoreError::BadPassword)?;
+    let nonce = XNonce::try_from(&blob[..NONCE_LEN]).map_err(|_| StoreError::Decrypt)?;
+    let plaintext = cipher
+        .decrypt(&nonce, &blob[NONCE_LEN..])
+        .map_err(|_| StoreError::Decrypt)?;
+    Ok(serde_json::from_slice(&plaintext)?)
+}
+
+/// Encrypts the session with the given 32-byte key and writes it to disk.
+fn store_blob(username: &str, session: &CachedSession, key: &[u8; 32]) -> Result<(), StoreError> {
+    let blob = seal(session, key)?;
     let mut map = read_all()?;
     map.insert(username.to_string(), B64.encode(&blob));
     write_all(&map)
 }
 
 /// Encrypts the session with a new random key, saves it, and returns the base64 bridge password.
-pub fn encrypt_and_save(
-    username: &str,
-    session: &CachedSession,
-) -> Result<String, StoreError> {
+pub fn encrypt_and_save(username: &str, session: &CachedSession) -> Result<String, StoreError> {
     let mut key = [0u8; 32];
     getrandom::fill(&mut key).map_err(|_| StoreError::Decrypt)?;
     store_blob(username, session, &key)?;
@@ -161,18 +195,9 @@ pub fn load(username: &str, bridge_password: &str) -> Result<CachedSession, Stor
         .get(username)
         .ok_or_else(|| StoreError::NotFound(username.to_string()))?;
     let blob = B64.decode(blob_b64).map_err(|_| StoreError::Decrypt)?;
-    if blob.len() <= NONCE_LEN {
-        return Err(StoreError::Decrypt);
-    }
-
-    let cipher = XChaCha20Poly1305::new_from_slice(&key_bytes).map_err(|_| StoreError::BadPassword)?;
+    let r = unseal(&blob, &key_bytes);
     key_bytes.zeroize();
-    let nonce = XNonce::try_from(&blob[..NONCE_LEN]).map_err(|_| StoreError::Decrypt)?;
-    let plaintext = cipher
-        .decrypt(&nonce, &blob[NONCE_LEN..])
-        .map_err(|_| StoreError::Decrypt)?;
-
-    Ok(serde_json::from_slice(&plaintext)?)
+    r
 }
 
 pub fn list_usernames() -> Result<Vec<String>, StoreError> {
@@ -184,4 +209,46 @@ pub fn remove(username: &str) -> Result<bool, StoreError> {
     let existed = map.remove(username).is_some();
     write_all(&map)?;
     Ok(existed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> CachedSession {
+        serde_json::from_value(serde_json::json!({
+            "uid": "u", "access_token": "a", "refresh_token": "r", "password_mode": 1,
+            "login_password": "lp", "mailbox_password": "mp", "key_salts": null
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn seal_round_trip() {
+        let key = [7u8; 32];
+        let blob = seal(&sample(), &key).unwrap();
+        let back = unseal(&blob, &key).unwrap();
+        assert_eq!(back.refresh_token, "r");
+        assert_eq!(back.mailbox_password, "mp");
+    }
+
+    #[test]
+    fn wrong_key_or_tampering_fails() {
+        let key = [7u8; 32];
+        let mut blob = seal(&sample(), &key).unwrap();
+        assert!(unseal(&blob, &[8u8; 32]).is_err());
+        assert!(unseal(&blob, &[7u8; 16]).is_err());
+        assert!(unseal(&blob[..NONCE_LEN], &key).is_err());
+        let last = blob.len() - 1;
+        blob[last] ^= 1;
+        assert!(unseal(&blob, &key).is_err());
+    }
+
+    #[test]
+    fn nonces_are_random() {
+        let key = [1u8; 32];
+        let a = seal(&sample(), &key).unwrap();
+        let b = seal(&sample(), &key).unwrap();
+        assert_ne!(a[..NONCE_LEN], b[..NONCE_LEN]);
+    }
 }
