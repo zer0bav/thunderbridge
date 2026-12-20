@@ -14,7 +14,7 @@ you, unless you prefer to stay anonymous.
 
 ## Supported versions
 
-Only the latest release and the `main` branch receive security fixes.
+Only the latest release and the `master` branch receive security fixes.
 
 ## Scope
 
