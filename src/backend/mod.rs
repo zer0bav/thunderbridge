@@ -15,7 +15,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub use crate::proton::messages::{Message, MessageAddress, label};
+pub use crate::proton::messages::{Attachment, Message, MessageAddress, label};
 
 /// A folder as shown to IMAP clients.
 #[derive(Clone, Debug)]
@@ -149,8 +149,9 @@ pub fn sent_key(raw: &[u8]) -> Option<String> {
 pub trait Backend: Send + Sync + 'static {
     type Account: Account;
 
-    /// Authenticates with the bridge password (the username is informational: one bridge
-    /// serves one account). Implementations may return a cached account.
+    /// Authenticates with the bridge password. The username picks the account when a
+    /// backend serves several; the password decides. Implementations may return a cached
+    /// account.
     fn login(
         &self,
         username: &str,
@@ -173,6 +174,9 @@ pub trait Account: Send + Sync + 'static {
 
     /// A full message with its body already decrypted (`is_encrypted` is 0 on return).
     fn message(&self, id: &str) -> impl Future<Output = anyhow::Result<Message>> + Send;
+
+    /// An attachment's decrypted data.
+    fn attachment(&self, att: &Attachment) -> impl Future<Output = anyhow::Result<Vec<u8>>> + Send;
 
     /// Marks messages read (`true`) or unread (`false`).
     fn set_read(
@@ -229,4 +233,7 @@ pub trait Account: Send + Sync + 'static {
 
     /// Recently sent messages (see [`SentLog`]).
     fn sent_log(&self) -> &SentLog;
+
+    /// The account's name, unique among the accounts a backend serves.
+    fn name(&self) -> &str;
 }

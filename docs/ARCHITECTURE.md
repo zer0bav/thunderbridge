@@ -33,10 +33,11 @@
 | `backend/`        | The `Backend`/`Account` traits the IMAP and SMTP servers use. `backend/proton.rs` wraps one shared Proton session per process; `backend/memory.rs` is the in-memory mailbox behind `demo` and the tests. |
 | `session.rs`      | Opens a stored session: refresh access token, load key-salts, unlock the PGP keyring. Shared by the IMAP and SMTP servers. |
 | `store.rs`        | On-disk session store. Session data is serialized to JSON and sealed with XChaCha20-Poly1305; the random key is handed to the user as the *bridge password* and never stored. |
-| `imap/`           | Hand-written IMAP4rev1 server. `mod.rs` holds the server state (shared folder listings kept current from the backend's event stream, `\Deleted` marks, the event poller) and the commands; `proto.rs` the lexer, sequence sets, dates and modified UTF-7; `fetch.rs` FETCH items and sections; `mime.rs` BODYSTRUCTURE and `BODY[n]` parts; `search.rs` SEARCH. |
-| `smtp.rs`         | Minimal SMTP server. Accepts a message from the client, authenticates with the bridge password, and hands the raw MIME to the send pipeline. |
-| `uidmap.rs`       | Persistent Proton-message-ID to IMAP-UID mapping (per folder), so clients do not re-download messages across reconnects. |
-| `tls.rs`          | Self-signed certificate generation/loading and the `TlsAcceptor` used by the optional TLS listeners. |
+| `imap/`           | Hand-written IMAP4rev1 server. `mod.rs` holds the `Hub` (the backend and one `Server` per account) and each account's state (shared folder listings kept current from the backend's event stream, `\Deleted` marks, the event poller, the cache of built messages) and the commands; `proto.rs` the lexer, sequence sets, dates and modified UTF-7; `fetch.rs` FETCH items and sections; `mime.rs` BODYSTRUCTURE and `BODY[n]` parts; `search.rs` SEARCH. |
+| `smtp.rs`         | SMTP submission server (STARTTLS, SIZE, 8BITMIME). Accepts a message from the client, authenticates with the bridge password, and hands the raw MIME to the send pipeline. |
+| `mime.rs`         | Builds the RFC 822 message a client fetches from Proton's parts (header, one body, attachments), and splits an outgoing message into body and attachments. |
+| `uidmap.rs`       | Persistent Proton-message-ID to IMAP-UID mapping (per account and folder, `uidmap-<user>.json`), so clients do not re-download messages across reconnects. |
+| `tls.rs`          | Self-signed certificate generation/loading, the `TlsAcceptor`, and the listener modes (plain, STARTTLS, implicit TLS). |
 | `proton/`         | ProtonMail API client (see below). |
 
 ## The `proton/` API layer (`src/proton/`)
@@ -49,8 +50,9 @@
 | `mail.rs`       | Account layer: current user, addresses, PGP key structures, key-salts. |
 | `messages.rs`   | Message listing and single-message fetch; read/unread marking. |
 | `events.rs`     | Label/unlabel, delete, import (APPEND) and the event stream. All of these endpoint paths are in its `path` module. |
-| `crypto.rs`     | PGP with `rpgp`: unlocks the keyring (user key via bcrypt-derived passphrase, address keys via the encrypted token), decrypts incoming bodies, and builds encrypted+signed bodies for sending. |
-| `send.rs`       | Outbound pipeline: parse the client MIME, create a Proton draft, and build one send package per recipient (encrypted PKESK for Proton recipients, cleartext session key for external recipients). |
+| `attachments.rs`| Attachment download and upload (`/mail/v4/attachments`). |
+| `crypto.rs`     | PGP with `rpgp`: unlocks the keyring (user key via bcrypt-derived passphrase, address keys via the encrypted token), decrypts incoming bodies and attachments, and builds encrypted+signed bodies and attachments for sending. |
+| `send.rs`       | Outbound pipeline: parse the client MIME, create a Proton draft, upload its attachments, and build one send package per recipient (encrypted PKESKs for Proton recipients, cleartext session keys for external recipients) covering the body and every attachment. |
 
 ## Key technical points
 
@@ -78,6 +80,16 @@
   tells its client at the next command or right away during IDLE (`EXISTS`, `EXPUNGE`,
   `FETCH FLAGS`). While polling works, listings never expire; if it fails, they fall back
   to reloading after `listing_ttl`.
+
+- **Attachments.** Proton stores a message as a header block, one body and separately
+  encrypted attachments. `mime::assemble` rebuilds the message a client expects (a
+  `multipart/mixed` when there are attachments; PGP/MIME bodies are kept as they are),
+  and the IMAP server caches the result, so BODYSTRUCTURE, sections and RFC822.SIZE
+  describe the same bytes. Until a message has been built, RFC822.SIZE is an estimate.
+
+- **Several accounts.** One `ProtonBackend` serves every saved session. A login tries the
+  account its name matches first, then the others; the bridge password, which decrypts
+  exactly one stored session, decides. Each account has its own IMAP state and UID map.
 
 - **Folders and labels.** A Proton folder is exclusive (adding a folder label moves the
   message), a label is not. So MOVE into a folder only adds the destination, MOVE out of a

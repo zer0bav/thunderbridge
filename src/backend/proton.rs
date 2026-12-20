@@ -1,31 +1,48 @@
-//! The ProtonMail backend: one shared, lazily opened [`Session`] per process.
+//! The ProtonMail backend: one shared, lazily opened [`Session`] per stored account.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::{
-    Account, Backend, Change, EventBatch, Folder, Message, SentLog, label, system_folders,
+    Account, Attachment, Backend, Change, EventBatch, Folder, Message, SentLog, label,
+    system_folders,
 };
 use crate::proton::events::action;
 use crate::session::Session;
 
-/// Opens the stored Proton session on the first successful login and shares it with
-/// every later connection, so a single `Client` owns the single-use refresh-token chain.
+/// Serves one or more stored accounts. Each account's session is opened on its first
+/// successful login and shared with every later connection, so a single `Client` owns
+/// that account's single-use refresh-token chain.
 pub struct ProtonBackend {
-    username: String,
-    session: tokio::sync::Mutex<Option<Arc<ProtonAccount>>>,
+    usernames: Vec<String>,
+    sessions: tokio::sync::Mutex<HashMap<String, Arc<ProtonAccount>>>,
 }
 
 impl ProtonBackend {
-    pub fn new(username: impl Into<String>) -> Self {
+    pub fn new(usernames: Vec<String>) -> Self {
         Self {
-            username: username.into(),
-            session: tokio::sync::Mutex::new(None),
+            usernames,
+            sessions: tokio::sync::Mutex::new(HashMap::new()),
         }
     }
 
-    pub fn username(&self) -> &str {
-        &self.username
+    pub fn usernames(&self) -> &[String] {
+        &self.usernames
     }
+}
+
+/// The served accounts in the order a login should try them: those the login name
+/// matches first (`alice`, `alice@proton.me` and `Alice` all match `alice`), then the
+/// rest, since the bridge password alone already identifies an account.
+fn candidates<'a>(usernames: &'a [String], login: &str) -> Vec<&'a str> {
+    let local = |u: &str| u.split('@').next().unwrap_or(u).to_lowercase();
+    let wanted = local(login.trim());
+    let (mut hit, rest): (Vec<&str>, Vec<&str>) = usernames
+        .iter()
+        .map(String::as_str)
+        .partition(|u| local(u) == wanted);
+    hit.extend(rest);
+    hit
 }
 
 impl Backend for ProtonBackend {
@@ -34,24 +51,28 @@ impl Backend for ProtonBackend {
     /// The bridge password is checked on every call (a cheap decrypt of the stored
     /// session), so a wrong password is rejected even when a session is already open.
     /// Holding the lock across `Session::open` serializes concurrent first logins.
-    async fn login(&self, _username: &str, password: &str) -> anyhow::Result<Arc<ProtonAccount>> {
-        crate::store::load(&self.username, password)
-            .map_err(|_| anyhow::anyhow!("invalid credentials"))?;
-        let mut guard = self.session.lock().await;
-        if let Some(acc) = guard.as_ref() {
+    async fn login(&self, username: &str, password: &str) -> anyhow::Result<Arc<ProtonAccount>> {
+        let user = candidates(&self.usernames, username)
+            .into_iter()
+            .find(|u| crate::store::load(u, password).is_ok())
+            .ok_or_else(|| anyhow::anyhow!("invalid credentials"))?;
+        let mut sessions = self.sessions.lock().await;
+        if let Some(acc) = sessions.get(user) {
             return Ok(acc.clone());
         }
-        let session = Session::open(&self.username, password).await?;
+        let session = Session::open(user, password).await?;
         let acc = Arc::new(ProtonAccount {
+            name: user.to_string(),
             session,
             sent: SentLog::default(),
         });
-        *guard = Some(acc.clone());
+        sessions.insert(user.to_string(), acc.clone());
         Ok(acc)
     }
 }
 
 pub struct ProtonAccount {
+    name: String,
     session: Session,
     sent: SentLog,
 }
@@ -101,6 +122,14 @@ impl Account for ProtonAccount {
             m.is_encrypted = 0;
         }
         Ok(m)
+    }
+
+    async fn attachment(&self, att: &Attachment) -> anyhow::Result<Vec<u8>> {
+        let data = self.session.client.attachment_data(&att.id).await?;
+        Ok(self
+            .session
+            .keyring
+            .decrypt_attachment(&att.key_packets, &data)?)
     }
 
     async fn set_read(&self, ids: &[String], read: bool) -> anyhow::Result<()> {
@@ -197,7 +226,32 @@ impl Account for ProtonAccount {
         Ok(batch)
     }
 
+    fn name(&self) -> &str {
+        &self.name
+    }
+
     fn sent_log(&self) -> &SentLog {
         &self.sent
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_name_picks_the_account_first() {
+        let users = vec![
+            "bob".to_string(),
+            "alice".to_string(),
+            "carol@pm.me".to_string(),
+        ];
+        assert_eq!(
+            candidates(&users, "Alice@proton.me"),
+            ["alice", "bob", "carol@pm.me"]
+        );
+        assert_eq!(candidates(&users, "carol"), ["carol@pm.me", "bob", "alice"]);
+        // An unknown name still tries every account: the password decides.
+        assert_eq!(candidates(&users, "x"), ["bob", "alice", "carol@pm.me"]);
     }
 }

@@ -29,8 +29,9 @@ use tokio::sync::broadcast;
 use tokio_rustls::TlsAcceptor;
 
 use crate::backend::{
-    Account, Backend, Change, Folder, Message, is_system_folder, label, sent_key,
+    Account, Attachment, Backend, Change, Folder, Message, is_system_folder, label, sent_key,
 };
+use crate::tls;
 use crate::uidmap::UidStore;
 use fetch::Item;
 pub(crate) use proto::rfc2822_date;
@@ -57,11 +58,40 @@ fn debug() -> bool {
 
 type Slot = Arc<tokio::sync::Mutex<Option<CachedFolder>>>;
 
-/// State shared by every IMAP connection and listener (plain and TLS): the backend, the
-/// one persistent UID map, and the per-folder listing cache that the event stream keeps
-/// current.
-pub struct Server<B: Backend> {
+/// Shared by every IMAP connection and listener (plain and TLS): the backend and one
+/// [`Server`] per account, made on the account's first login.
+pub struct Hub<B: Backend> {
     backend: Arc<B>,
+    load_uids: Box<dyn Fn(&str) -> UidStore + Send + Sync>,
+    servers: Mutex<HashMap<String, Arc<Server<B>>>>,
+}
+
+impl<B: Backend> Hub<B> {
+    /// `load_uids` gives an account's persistent UID map, by account name.
+    pub fn new(
+        backend: Arc<B>,
+        load_uids: impl Fn(&str) -> UidStore + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            backend,
+            load_uids: Box::new(load_uids),
+            servers: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn server_for(&self, account: &str) -> Arc<Server<B>> {
+        self.servers
+            .lock()
+            .unwrap()
+            .entry(account.to_string())
+            .or_insert_with(|| Server::new((self.load_uids)(account)))
+            .clone()
+    }
+}
+
+/// One account's state, shared by its connections: the persistent UID map and the
+/// per-folder listing cache that the event stream keeps current.
+pub struct Server<B: Backend> {
     uids: Mutex<UidStore>,
     folder_locks: Mutex<HashMap<String, Slot>>,
     /// `\Deleted` marks, by (label, message ID). They live only here, until EXPUNGE.
@@ -75,12 +105,69 @@ pub struct Server<B: Backend> {
     /// never expire.
     live: AtomicBool,
     poller_started: tokio::sync::Mutex<bool>,
+    /// Recently built messages, so a client's several FETCHes of one message (and the
+    /// RFC822.SIZE it saw) do not download and decrypt it each time.
+    bodies: Mutex<BodyCache>,
+    /// Ties the state to one backend's account type.
+    _backend: std::marker::PhantomData<fn() -> B>,
+}
+
+/// Built messages by ID, least recently used dropped first, up to [`BodyCache::CAP`] bytes.
+#[derive(Default)]
+struct BodyCache {
+    map: HashMap<String, (Arc<Vec<u8>>, u64)>,
+    bytes: usize,
+    tick: u64,
+}
+
+impl BodyCache {
+    const CAP: usize = 64 << 20;
+
+    fn get(&mut self, id: &str) -> Option<Arc<Vec<u8>>> {
+        self.tick += 1;
+        let tick = self.tick;
+        self.map.get_mut(id).map(|e| {
+            e.1 = tick;
+            e.0.clone()
+        })
+    }
+
+    fn len_of(&self, id: &str) -> Option<usize> {
+        self.map.get(id).map(|e| e.0.len())
+    }
+
+    fn insert(&mut self, id: &str, raw: Arc<Vec<u8>>) {
+        if raw.len() > Self::CAP / 4 {
+            return;
+        }
+        self.tick += 1;
+        self.bytes += raw.len();
+        if let Some((old, _)) = self.map.insert(id.to_string(), (raw, self.tick)) {
+            self.bytes -= old.len();
+        }
+        while self.bytes > Self::CAP {
+            let Some(oldest) = self
+                .map
+                .iter()
+                .min_by_key(|(_, e)| e.1)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.remove(&oldest);
+        }
+    }
+
+    fn remove(&mut self, id: &str) {
+        if let Some((old, _)) = self.map.remove(id) {
+            self.bytes -= old.len();
+        }
+    }
 }
 
 impl<B: Backend> Server<B> {
-    pub fn new(backend: Arc<B>, uids: UidStore) -> Arc<Self> {
+    fn new(uids: UidStore) -> Arc<Self> {
         Arc::new(Self {
-            backend,
             uids: Mutex::new(uids),
             folder_locks: Mutex::new(HashMap::new()),
             deleted: Mutex::new(HashSet::new()),
@@ -89,6 +176,8 @@ impl<B: Backend> Server<B> {
             generation: AtomicU64::new(0),
             live: AtomicBool::new(false),
             poller_started: tokio::sync::Mutex::new(false),
+            bodies: Mutex::new(BodyCache::default()),
+            _backend: std::marker::PhantomData,
         })
     }
 
@@ -113,6 +202,15 @@ impl<B: Backend> Server<B> {
     fn notify(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
         let _ = self.changed.send(());
+    }
+
+    /// RFC822.SIZE: exact once the message has been built, an upper bound before.
+    fn size_of(&self, meta: &Message) -> usize {
+        self.bodies
+            .lock()
+            .unwrap()
+            .len_of(&meta.id)
+            .unwrap_or_else(|| crate::mime::size_hint(meta))
     }
 
     fn is_live(&self) -> bool {
@@ -153,6 +251,21 @@ impl<B: Backend> Server<B> {
     async fn apply(&self, changes: &[Change]) {
         if changes.is_empty() {
             return;
+        }
+        {
+            // Drafts can be edited in Proton's apps (same ID, new body).
+            let mut bodies = self.bodies.lock().unwrap();
+            for ch in changes {
+                match ch {
+                    Change::Delete(id) => bodies.remove(id),
+                    Change::Upsert(m)
+                        if m.has_label(label::DRAFTS) || m.has_label(label::ALL_DRAFTS) =>
+                    {
+                        bodies.remove(&m.id)
+                    }
+                    Change::Upsert(_) => {}
+                }
+            }
         }
         for (label, slot) in self.slots() {
             let mut guard = slot.lock().await;
@@ -303,31 +416,36 @@ struct CachedFolder {
     msgs: Arc<Vec<Msg>>,
 }
 
-/// Accepts IMAP connections on `listener` (implicit TLS when `tls` is set).
+/// Accepts IMAP connections on `listener`: implicit TLS, or plaintext that the client
+/// may upgrade with STARTTLS.
 pub async fn serve<B: Backend>(
-    server: Arc<Server<B>>,
+    hub: Arc<Hub<B>>,
     listener: TcpListener,
-    tls: Option<TlsAcceptor>,
+    mode: tls::Mode,
 ) -> anyhow::Result<()> {
     eprintln!(
         "IMAP{}: listening on {}",
-        if tls.is_some() { " (TLS)" } else { "" },
+        if matches!(mode, tls::Mode::Implicit(_)) {
+            " (TLS)"
+        } else {
+            ""
+        },
         listener.local_addr()?
     );
     loop {
         let (tcp, peer) = listener.accept().await?;
-        let tls = tls.clone();
-        let server = server.clone();
+        let mode = mode.clone();
+        let hub = hub.clone();
         tokio::spawn(async move {
-            let res = match tls {
-                Some(acc) => match acc.accept(tcp).await {
-                    Ok(s) => handle_conn(s, server).await,
+            let res = match &mode {
+                tls::Mode::Implicit(acc) => match acc.accept(tcp).await {
+                    Ok(s) => handle_conn(Box::new(s), hub, None).await,
                     Err(e) => {
                         eprintln!("IMAP [{peer}] TLS handshake: {e}");
                         return;
                     }
                 },
-                None => handle_conn(tcp, server).await,
+                _ => handle_conn(Box::new(tcp), hub, mode.starttls().cloned()).await,
             };
             match res {
                 Ok(()) => eprintln!("IMAP [{peer}] connection closed by client"),
@@ -501,11 +619,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
 /// Per-connection state.
 struct Session<B: Backend> {
     acc: Option<Arc<B::Account>>,
+    /// The logged-in account's state (set together with `acc`).
+    server: Option<Arc<Server<B>>>,
     folders: Vec<Folder>,
     sel: Option<Selected>,
+    /// Set on a plaintext connection that may still switch to TLS.
+    starttls: Option<TlsAcceptor>,
 }
 
 impl<B: Backend> Session<B> {
+    fn capabilities(&self) -> String {
+        if self.starttls.is_some() {
+            format!("{CAPABILITIES} STARTTLS")
+        } else {
+            CAPABILITIES.to_string()
+        }
+    }
+
     fn folder(&self, name: &str) -> Option<Folder> {
         let name = mutf7_decode(name);
         self.folders
@@ -515,26 +645,45 @@ impl<B: Backend> Session<B> {
     }
 }
 
-async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send, B: Backend>(
-    stream: S,
-    server: Arc<Server<B>>,
-) -> anyhow::Result<()> {
-    let (r, w) = split(stream);
-    let mut c = Conn {
-        reader: BufReader::new(r),
-        writer: w,
-        pending: Vec::new(),
-    };
-    c.send(&format!(
-        "* OK [CAPABILITY {CAPABILITIES}] thunderbridge ready\r\n"
-    ))
-    .await?;
+impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
+    fn new(stream: S) -> Self {
+        let (r, w) = split(stream);
+        Conn {
+            reader: BufReader::new(r),
+            writer: w,
+            pending: Vec::new(),
+        }
+    }
+}
 
+impl Conn<tls::BoxStream> {
+    /// Switches the connection to TLS. Input the client sent before the handshake is
+    /// dropped, so nothing injected in plaintext is read as if it came over TLS.
+    async fn start_tls(self, acceptor: &TlsAcceptor) -> std::io::Result<Self> {
+        let stream = self.reader.into_inner().unsplit(self.writer);
+        let tls = acceptor.accept(stream).await?;
+        Ok(Conn::new(Box::new(tls) as tls::BoxStream))
+    }
+}
+
+async fn handle_conn<B: Backend>(
+    stream: tls::BoxStream,
+    hub: Arc<Hub<B>>,
+    starttls: Option<TlsAcceptor>,
+) -> anyhow::Result<()> {
+    let mut c = Conn::new(stream);
     let mut st = Session::<B> {
         acc: None,
+        server: None,
         folders: Vec::new(),
         sel: None,
+        starttls,
     };
+    c.send(&format!(
+        "* OK [CAPABILITY {}] thunderbridge ready\r\n",
+        st.capabilities()
+    ))
+    .await?;
 
     while let Some((line, lits)) = c.read_command(st.acc.is_some()).await? {
         let (tag, rest) = line.split_once(' ').unwrap_or((&line, ""));
@@ -557,7 +706,23 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send, B: Backend>(
             }
         }
 
-        let reply = match run(&mut c, &server, &mut st, &cmd_up, args, &lits, is_uid).await? {
+        if cmd_up == "STARTTLS" {
+            match st.starttls.take() {
+                Some(acceptor) if st.acc.is_none() => {
+                    c.send(&format!("{tag} OK Begin TLS negotiation now\r\n"))
+                        .await?;
+                    c = c.start_tls(&acceptor).await?;
+                }
+                other => {
+                    st.starttls = other;
+                    c.send(&format!("{tag} BAD STARTTLS not available\r\n"))
+                        .await?;
+                }
+            }
+            continue;
+        }
+
+        let reply = match run(&mut c, &hub, &mut st, &cmd_up, args, &lits, is_uid).await? {
             Some(r) => r,
             None => {
                 c.send(&format!("{tag} OK LOGOUT completed\r\n")).await?;
@@ -567,7 +732,8 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send, B: Backend>(
 
         // Tell the client about changes made elsewhere. RFC 3501 §7.4.1: no EXPUNGE while
         // answering FETCH, STORE or SEARCH (their UID forms are fine).
-        if let (Some(acc), Some(sel)) = (st.acc.clone(), st.sel.as_mut())
+        if let (Some(acc), Some(server), Some(sel)) =
+            (st.acc.clone(), st.server.clone(), st.sel.as_mut())
             && !matches!(cmd_up.as_str(), "SELECT" | "EXAMINE")
         {
             let allow_expunge = is_uid || !matches!(cmd_up.as_str(), "FETCH" | "STORE" | "SEARCH");
@@ -583,7 +749,7 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send, B: Backend>(
 /// `BAD ...`), or `None` for LOGOUT.
 async fn run<S: AsyncRead + AsyncWrite + Unpin + Send, B: Backend>(
     c: &mut Conn<S>,
-    server: &Arc<Server<B>>,
+    hub: &Hub<B>,
     st: &mut Session<B>,
     cmd: &str,
     args: &str,
@@ -596,7 +762,8 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin + Send, B: Backend>(
     // Commands that work in any state.
     match cmd {
         "CAPABILITY" => {
-            c.send(&format!("* CAPABILITY {CAPABILITIES}\r\n")).await?;
+            c.send(&format!("* CAPABILITY {}\r\n", st.capabilities()))
+                .await?;
             return Ok(Some("OK CAPABILITY completed".into()));
         }
         "NOOP" | "CHECK" => return Ok(Some(format!("OK {cmd} completed"))),
@@ -606,12 +773,17 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin + Send, B: Backend>(
         }
         "LOGIN" => {
             let (user, pass) = (arg(0).unwrap_or_default(), arg(1).unwrap_or_default());
-            return Ok(Some(match server.backend.login(&user, &pass).await {
+            if st.acc.is_some() {
+                return Ok(Some("BAD already logged in".into()));
+            }
+            return Ok(Some(match hub.backend.login(&user, &pass).await {
                 Ok(acc) => {
+                    let server = hub.server_for(acc.name());
                     st.folders = acc.folders().await;
                     *server.folders.lock().unwrap() = st.folders.clone();
                     server.ensure_poller(acc.clone()).await;
                     st.acc = Some(acc);
+                    st.server = Some(server);
                     "OK LOGIN completed".into()
                 }
                 Err(e) => {
@@ -623,13 +795,14 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin + Send, B: Backend>(
         "AUTHENTICATE" => return Ok(Some("NO [CANNOT] use LOGIN".into())),
         _ => {}
     }
-    let Some(acc) = st.acc.clone() else {
+    let (Some(acc), Some(server)) = (st.acc.clone(), st.server.clone()) else {
         return Ok(Some(if is_known(cmd) {
             "NO not authenticated".into()
         } else {
             "BAD unknown command".into()
         }));
     };
+    let server = &server;
 
     // Commands that need an authenticated session.
     match cmd {
@@ -761,7 +934,7 @@ async fn run<S: AsyncRead + AsyncWrite + Unpin + Send, B: Backend>(
                 .await
                 .map(Some)
         }
-        "SEARCH" => handle_search(c, acc.as_ref(), sel, &toks, lits, is_uid)
+        "SEARCH" => handle_search(c, server, acc.as_ref(), sel, &toks, lits, is_uid)
             .await
             .map(Some),
         "COPY" | "MOVE" => {
@@ -1138,7 +1311,7 @@ async fn handle_fetch<S: AsyncRead + AsyncWrite + Unpin + Send, B: Backend>(
     for &i in &targets {
         let m = &sel.msgs[i];
         let raw = if needs_raw {
-            match build_rfc822(acc, &m.meta).await {
+            match build_rfc822(server, acc, &m.meta).await {
                 Some(r) => Some(r),
                 None => {
                     unavailable += 1;
@@ -1160,7 +1333,10 @@ async fn handle_fetch<S: AsyncRead + AsyncWrite + Unpin + Send, B: Backend>(
                 Item::InternalDate => parts
                     .push(format!("INTERNALDATE \"{}\"", internal_date(m.meta.time)).into_bytes()),
                 Item::Size => {
-                    let size = raw.as_ref().map_or(m.meta.size.max(0) as usize, Vec::len);
+                    let size = match &raw {
+                        Some(r) => r.len(),
+                        None => server.size_of(&m.meta),
+                    };
                     parts.push(format!("RFC822.SIZE {size}").into_bytes());
                 }
                 Item::Envelope => {
@@ -1168,8 +1344,8 @@ async fn handle_fetch<S: AsyncRead + AsyncWrite + Unpin + Send, B: Backend>(
                 }
                 Item::BodyStructure => {
                     let bs = raw
-                        .as_deref()
-                        .and_then(mime::body_structure)
+                        .as_ref()
+                        .and_then(|r| mime::body_structure(r))
                         .unwrap_or_else(|| {
                             "(\"text\" \"plain\" (\"charset\" \"utf-8\") NIL NIL \"7bit\" 0 0)"
                                 .into()
@@ -1182,8 +1358,11 @@ async fn handle_fetch<S: AsyncRead + AsyncWrite + Unpin + Send, B: Backend>(
                     label,
                     ..
                 } => {
-                    let data =
-                        fetch::extract(raw.as_deref().unwrap_or_default(), section, *partial);
+                    let data = fetch::extract(
+                        raw.as_ref().map_or(&[][..], |r| r.as_slice()),
+                        section,
+                        *partial,
+                    );
                     let mut p = format!("{label} {{{}}}\r\n", data.len()).into_bytes();
                     p.extend_from_slice(&data);
                     parts.push(p);
@@ -1348,9 +1527,10 @@ async fn handle_store<S: AsyncRead + AsyncWrite + Unpin + Send, B: Backend>(
     Ok("OK STORE completed".into())
 }
 
-async fn handle_search<S: AsyncRead + AsyncWrite + Unpin + Send, A: Account>(
+async fn handle_search<S: AsyncRead + AsyncWrite + Unpin + Send, B: Backend>(
     c: &mut Conn<S>,
-    acc: &A,
+    server: &Server<B>,
+    acc: &B::Account,
     sel: &Selected,
     toks: &[Tok],
     lits: &[Vec<u8>],
@@ -1361,10 +1541,10 @@ async fn handle_search<S: AsyncRead + AsyncWrite + Unpin + Send, A: Account>(
         Err(e) => return Ok(format!("BAD {e}")),
     };
     // Criteria on headers or text need the messages: fetch the newest few hundred.
-    let mut raws: HashMap<usize, Vec<u8>> = HashMap::new();
+    let mut raws: HashMap<usize, Arc<Vec<u8>>> = HashMap::new();
     if key.needs_raw() {
         for i in (0..sel.msgs.len()).rev().take(MAX_SEARCH_FETCH) {
-            if let Some(r) = build_rfc822(acc, &sel.msgs[i].meta).await {
+            if let Some(r) = build_rfc822(server, acc, &sel.msgs[i].meta).await {
                 raws.insert(i, r);
             }
         }
@@ -1384,7 +1564,7 @@ async fn handle_search<S: AsyncRead + AsyncWrite + Unpin + Send, A: Account>(
                     uid: m.uid,
                     meta: &m.meta,
                     deleted: m.deleted,
-                    raw: raws.get(i).map(Vec::as_slice),
+                    raw: raws.get(i).map(|r| r.as_slice()),
                 },
                 &lim,
             )
@@ -1623,66 +1803,46 @@ async fn fetch_full<A: Account>(session: &A, id: &str) -> Option<Message> {
     None
 }
 
-/// The message as RFC 822: the original header block + the decrypted body. `None` when it
-/// could not be fetched; the FETCH then fails so the client asks again later instead of
-/// caching a placeholder.
-async fn build_rfc822<A: Account>(session: &A, meta: &Message) -> Option<Vec<u8>> {
-    let full = fetch_full(session, &meta.id).await?;
-    let header = if full.header.trim().is_empty() {
-        synth_headers(&full)
-    } else {
-        full.header.trim_end().to_string()
-    };
-    if full.mime_type.starts_with("multipart/") {
-        // PGP/MIME: the decrypted body is a whole MIME entity with its own content headers,
-        // which replace the outer ones (multipart/encrypted).
-        let outer: String = crate::proton::events::header_fields(&header)
-            .into_iter()
-            .filter(|f| {
-                let name = f
-                    .split(':')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase();
-                !name.starts_with("content-") && name != "mime-version"
-            })
-            .collect();
-        return Some(format!("{outer}MIME-Version: 1.0\r\n{}", full.body).into_bytes());
+/// Downloads an attachment, retrying like [`fetch_full`].
+async fn fetch_attachment<A: Account>(acc: &A, att: &Attachment) -> Option<Vec<u8>> {
+    for attempt in 0..3u32 {
+        match acc.attachment(att).await {
+            Ok(d) => return Some(d),
+            Err(e) => {
+                eprintln!(
+                    "IMAP attachment {} attempt {} failed: {e}",
+                    att.id,
+                    attempt + 1
+                );
+                tokio::time::sleep(Duration::from_millis(400 * (attempt as u64 + 1))).await;
+            }
+        }
     }
-    Some(format!("{header}\r\n\r\n{}", full.body).into_bytes())
+    None
 }
 
-fn synth_headers(m: &Message) -> String {
-    let from = m
-        .sender
-        .as_ref()
-        .map(|s| fmt_addr(&s.name, &s.address))
-        .unwrap_or_default();
-    let to = m
-        .to_list
-        .iter()
-        .map(|a| fmt_addr(&a.name, &a.address))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let ct = if m.mime_type.is_empty() {
-        "text/html; charset=utf-8"
-    } else {
-        &m.mime_type
-    };
-    format!(
-        "From: {from}\r\nTo: {to}\r\nSubject: {}\r\nDate: {}\r\nContent-Type: {ct}\r\nMIME-Version: 1.0",
-        m.subject,
-        rfc2822_date(m.time),
-    )
-}
-
-fn fmt_addr(name: &str, addr: &str) -> String {
-    if name.is_empty() {
-        addr.to_string()
-    } else {
-        format!("{name} <{addr}>")
+/// The message as RFC 822, from the body cache or built from the decrypted body and
+/// attachments. `None` when it could not be fetched; the FETCH then fails so the client
+/// asks again later instead of caching a placeholder.
+async fn build_rfc822<B: Backend>(
+    server: &Server<B>,
+    acc: &B::Account,
+    meta: &Message,
+) -> Option<Arc<Vec<u8>>> {
+    if let Some(r) = server.bodies.lock().unwrap().get(&meta.id) {
+        return Some(r);
     }
+    let full = fetch_full(acc, &meta.id).await?;
+    let mut atts = Vec::new();
+    // A PGP/MIME body already carries its attachments.
+    if !full.mime_type.starts_with("multipart/") {
+        for a in &full.attachments {
+            atts.push((a.clone(), fetch_attachment(acc, a).await?));
+        }
+    }
+    let raw = Arc::new(crate::mime::assemble(&full, &atts));
+    server.bodies.lock().unwrap().insert(&meta.id, raw.clone());
+    Some(raw)
 }
 
 fn envelope(m: &Message) -> String {
@@ -1718,6 +1878,9 @@ fn addr_list(list: &[crate::backend::MessageAddress]) -> String {
         .collect();
     format!("({})", items.join(""))
 }
+
+#[cfg(test)]
+pub(crate) use mime::body_structure as body_structure_of;
 
 #[cfg(test)]
 mod tests;

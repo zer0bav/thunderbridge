@@ -2,22 +2,36 @@
 
 use std::net::SocketAddr;
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf, split};
 use tokio::net::TcpStream;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+
+use crate::tls::BoxStream;
 
 pub struct Client {
-    reader: BufReader<OwnedReadHalf>,
-    writer: OwnedWriteHalf,
+    reader: BufReader<ReadHalf<BoxStream>>,
+    writer: WriteHalf<BoxStream>,
 }
 
 impl Client {
     pub async fn connect(addr: SocketAddr) -> Self {
-        let (r, w) = TcpStream::connect(addr).await.unwrap().into_split();
+        Self::over(Box::new(TcpStream::connect(addr).await.unwrap()))
+    }
+
+    fn over(stream: BoxStream) -> Self {
+        let (r, w) = split(stream);
         Self {
             reader: BufReader::new(r),
             writer: w,
         }
+    }
+
+    /// Runs the TLS handshake on this connection (after STARTTLS was accepted).
+    pub async fn start_tls(self, connector: &tokio_rustls::TlsConnector) -> Self {
+        assert!(self.reader.buffer().is_empty(), "unread data before TLS");
+        let stream = self.reader.into_inner().unsplit(self.writer);
+        let name = tokio_rustls::rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let tls = connector.connect(name, stream).await.unwrap();
+        Self::over(Box::new(tls))
     }
 
     /// Reads one line without the trailing CRLF.

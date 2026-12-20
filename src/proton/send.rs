@@ -1,6 +1,7 @@
-//! Outgoing mail: parse the MIME, create a Proton draft, encrypt the body with a
-//! session key, produce a PKESK (internal) or cleartext (external) key packet per
-//! recipient, and send via `POST /messages/{id}`.
+//! Outgoing mail: parse the MIME, create a Proton draft, upload its attachments, encrypt
+//! the body with a session key, produce a PKESK (internal) or cleartext (external) key
+//! packet per recipient for the body and each attachment, and send via
+//! `POST /messages/{id}`.
 
 use std::collections::HashMap;
 
@@ -8,6 +9,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use serde::{Deserialize, Serialize};
 
+use super::attachments::NewAttachment;
 use super::client::{ApiError, Client};
 use super::crypto::pkesk_for_recipient;
 use crate::session::Session;
@@ -80,6 +82,12 @@ struct AddressPkg {
     body_key_packet: Option<String>,
     #[serde(rename = "Signature")]
     signature: i32,
+    /// Attachment ID → the attachment's session key as a PKESK to this recipient.
+    #[serde(
+        rename = "AttachmentKeyPackets",
+        skip_serializing_if = "HashMap::is_empty"
+    )]
+    attachment_key_packets: HashMap<String, String>,
 }
 #[derive(Serialize)]
 struct PackedKey {
@@ -100,6 +108,9 @@ struct PackageSet {
     body: String,
     #[serde(rename = "BodyKey", skip_serializing_if = "Option::is_none")]
     body_key: Option<PackedKey>,
+    /// For cleartext recipients: attachment ID → session key in the clear.
+    #[serde(rename = "AttachmentKeys", skip_serializing_if = "HashMap::is_empty")]
+    attachment_keys: HashMap<String, PackedKey>,
 }
 #[derive(Serialize)]
 struct SendReq {
@@ -136,14 +147,15 @@ pub async fn send_mail(
         .ok_or_else(|| anyhow::anyhow!("could not parse MIME"))?;
 
     let subject = parsed.subject().unwrap_or("").to_string();
-    let html = parsed.body_html(0).map(|h| h.into_owned());
-    let text = parsed.body_text(0).map(|t| t.into_owned());
-    // Internal: prefer HTML. External (ClearScheme) REQUIRES text/plain on Proton.
-    let (body, mime_type) = match &html {
-        Some(h) => (h.clone(), "text/html".to_string()),
-        None => (text.clone().unwrap_or_default(), "text/plain".to_string()),
-    };
-    let external_body = text.clone().or_else(|| html.clone()).unwrap_or_default();
+    let attachments = crate::mime::attachments_of(&parsed);
+    // Internal: the HTML part if there is one. External (ClearScheme) REQUIRES text/plain
+    // on Proton (mail-parser derives one from HTML-only messages).
+    let (body, mime_type) = crate::mime::body_of(&parsed);
+    let mime_type = mime_type.to_string();
+    let external_body = parsed
+        .body_text(0)
+        .map(|t| t.into_owned())
+        .unwrap_or_else(|| body.clone());
 
     // Sender address (the first address).
     let addr = session
@@ -153,6 +165,21 @@ pub async fn send_mail(
 
     let to_list = header_addrs(parsed.to());
     let cc_list = header_addrs(parsed.cc());
+    // Envelope recipients missing from To and Cc are Bcc recipients (clients drop the Bcc
+    // header before sending).
+    let bcc_list: Vec<AddrRef> = envelope_rcpts
+        .iter()
+        .filter(|r| {
+            !to_list
+                .iter()
+                .chain(&cc_list)
+                .any(|a| a.address.eq_ignore_ascii_case(r))
+        })
+        .map(|r| AddrRef {
+            address: r.clone(),
+            name: String::new(),
+        })
+        .collect();
 
     // 1) Draft (body encrypted to self).
     let enc_body = session.keyring.encrypt_to_self(&body)?;
@@ -165,7 +192,7 @@ pub async fn send_mail(
             },
             to_list,
             cc_list,
-            bcc_list: Vec::new(),
+            bcc_list,
             body: enc_body,
             mime_type: mime_type.clone(),
             address_id: addr.id.clone(),
@@ -173,6 +200,8 @@ pub async fn send_mail(
         },
     };
     let draft_id = session.client.create_draft(&draft).await?;
+    // Attachment ID → session key.
+    let att_keys = upload_attachments(session, &draft_id, &attachments).await?;
 
     // 2) Split recipients into internal (Proton, has a PGP key) / external (cleartext).
     let mut internal: Vec<(String, String)> = Vec::new(); // (email, armored pubkey)
@@ -197,12 +226,17 @@ pub async fn send_mail(
         let mut addrs: HashMap<String, AddressPkg> = HashMap::new();
         for (email, pubkey) in &internal {
             let pkesk = pkesk_for_recipient(&sk, pubkey)?;
+            let mut attachment_key_packets = HashMap::new();
+            for (id, ask) in &att_keys {
+                attachment_key_packets.insert(id.clone(), pkesk_for_recipient(ask, pubkey)?);
+            }
             addrs.insert(
                 email.clone(),
                 AddressPkg {
                     typ: 1,
                     body_key_packet: Some(pkesk),
                     signature: 1,
+                    attachment_key_packets,
                 },
             );
         }
@@ -212,6 +246,7 @@ pub async fn send_mail(
             mime_type: mime_type.clone(),
             body: body_b64,
             body_key: None,
+            attachment_keys: HashMap::new(),
         });
     }
 
@@ -226,6 +261,7 @@ pub async fn send_mail(
                     typ: 4,
                     body_key_packet: None,
                     signature: 1,
+                    attachment_key_packets: HashMap::new(),
                 },
             );
         }
@@ -238,6 +274,18 @@ pub async fn send_mail(
                 algorithm: "aes256".to_string(),
                 key: B64.encode(&sk),
             }),
+            attachment_keys: att_keys
+                .iter()
+                .map(|(id, ask)| {
+                    (
+                        id.clone(),
+                        PackedKey {
+                            algorithm: "aes256".to_string(),
+                            key: B64.encode(ask),
+                        },
+                    )
+                })
+                .collect(),
         });
     }
 
@@ -254,11 +302,7 @@ pub async fn save_draft(session: &Session, raw: &[u8]) -> anyhow::Result<String>
     let parsed = mail_parser::MessageParser::default()
         .parse(raw)
         .ok_or_else(|| anyhow::anyhow!("could not parse MIME"))?;
-    let (body, mime_type) = match (parsed.body_html(0), parsed.body_text(0)) {
-        (Some(h), _) => (h.into_owned(), "text/html"),
-        (None, Some(t)) => (t.into_owned(), "text/plain"),
-        (None, None) => (String::new(), "text/plain"),
-    };
+    let (body, mime_type) = crate::mime::body_of(&parsed);
     let addr = session
         .addresses
         .first()
@@ -279,7 +323,32 @@ pub async fn save_draft(session: &Session, raw: &[u8]) -> anyhow::Result<String>
             unread: 0,
         },
     };
-    Ok(session.client.create_draft(&draft).await?)
+    let id = session.client.create_draft(&draft).await?;
+    upload_attachments(session, &id, &crate::mime::attachments_of(&parsed)).await?;
+    Ok(id)
+}
+
+/// Encrypts and uploads attachments to a draft. Returns each attachment's ID with its
+/// session key, which the send packages hand to the recipients.
+async fn upload_attachments(
+    session: &Session,
+    draft_id: &str,
+    atts: &[crate::mime::OutAttachment],
+) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
+    let mut out = Vec::with_capacity(atts.len());
+    for a in atts {
+        let sealed = session.keyring.seal_attachment(&a.name, &a.data)?;
+        let meta = NewAttachment {
+            message_id: draft_id,
+            filename: &a.name,
+            mime_type: &a.mime_type,
+            disposition: if a.inline { "inline" } else { "attachment" },
+            content_id: a.content_id.as_deref(),
+        };
+        let id = session.client.upload_attachment(&meta, &sealed).await?;
+        out.push((id, sealed.session_key));
+    }
+    Ok(out)
 }
 
 fn header_addrs(addr: Option<&mail_parser::Address>) -> Vec<AddrRef> {

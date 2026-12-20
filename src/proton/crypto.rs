@@ -8,7 +8,8 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use pgp::composed::{
-    ArmorOptions, Deserializable, Message, MessageBuilder, SignedPublicKey, SignedSecretKey,
+    ArmorOptions, Deserializable, DetachedSignature, Message, MessageBuilder, SignedPublicKey,
+    SignedSecretKey,
 };
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::crypto::sym::SymmetricKeyAlgorithm;
@@ -171,6 +172,78 @@ impl Keyring {
     }
 }
 
+/// An attachment encrypted for upload: Proton stores the key packets and the data packet
+/// separately.
+pub struct SealedAttachment {
+    /// PKESK of the session key, to the sender's own key.
+    pub key_packets: Vec<u8>,
+    /// The SEIPD packet with the data.
+    pub data_packet: Vec<u8>,
+    /// Detached signature over the plaintext.
+    pub signature: Vec<u8>,
+    /// The session key, so it can be handed to each recipient.
+    pub session_key: Vec<u8>,
+}
+
+impl Keyring {
+    /// Decrypts an attachment: its key packets (base64, from the metadata) followed by the
+    /// data packet (downloaded).
+    pub fn decrypt_attachment(
+        &self,
+        key_packets_b64: &str,
+        data: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        let mut bytes = B64
+            .decode(key_packets_b64.trim())
+            .map_err(|e| CryptoError::Pgp(format!("key packets: {e}")))?;
+        bytes.extend_from_slice(data);
+        for k in &self.keys {
+            let pw = Password::from(k.pw.clone());
+            if let Ok(v) = decrypt_to_bytes(&bytes, &pw, &k.skey) {
+                return Ok(v);
+            }
+        }
+        Err(CryptoError::DecryptFailed)
+    }
+
+    /// Encrypts an attachment with a fresh session key and signs it.
+    pub fn seal_attachment(
+        &self,
+        filename: &str,
+        data: &[u8],
+    ) -> Result<SealedAttachment, CryptoError> {
+        let key = self.keys.first().ok_or(CryptoError::NoKey)?;
+        let mut rng = rand::thread_rng();
+        let sym = SymmetricKeyAlgorithm::AES256;
+        let sk = sym.new_session_key(&mut rng);
+        let session_key = sk.as_ref().to_vec();
+        let mut builder =
+            MessageBuilder::from_bytes(filename.to_string(), data.to_vec()).seipd_v1(&mut rng, sym);
+        builder
+            .set_session_key(sk)
+            .map_err(|e| CryptoError::Pgp(e.to_string()))?;
+        let data_packet = builder
+            .to_vec(&mut rng)
+            .map_err(|e| CryptoError::Pgp(e.to_string()))?;
+        let key_packets = pkesk_packet(&session_key, &key.skey.to_public_key())?;
+        let signature = DetachedSignature::sign_binary_data(
+            &mut rng,
+            &key.skey.primary_key,
+            &Password::from(key.pw.clone()),
+            HashAlgorithm::Sha256,
+            data,
+        )
+        .and_then(|s| s.to_bytes())
+        .map_err(|e| CryptoError::Pgp(e.to_string()))?;
+        Ok(SealedAttachment {
+            key_packets,
+            data_packet,
+            signature,
+            session_key,
+        })
+    }
+}
+
 /// Encrypts the session key as a PKESK for a recipient's armored public key (base64 packet).
 pub fn pkesk_for_recipient(
     session_key_bytes: &[u8],
@@ -178,6 +251,14 @@ pub fn pkesk_for_recipient(
 ) -> Result<String, CryptoError> {
     let (pubkey, _) = SignedPublicKey::from_string(recipient_pubkey_armored)
         .map_err(|e| CryptoError::Pgp(format!("recipient key: {e}")))?;
+    Ok(B64.encode(pkesk_packet(session_key_bytes, &pubkey)?))
+}
+
+/// A framed PKESK packet carrying `session_key_bytes` to `pubkey`.
+fn pkesk_packet(
+    session_key_bytes: &[u8],
+    pubkey: &SignedPublicKey,
+) -> Result<Vec<u8>, CryptoError> {
     let mut rng = rand::thread_rng();
     let sym = SymmetricKeyAlgorithm::AES256;
     // Rebuild the RawSessionKey from bytes.
@@ -186,16 +267,15 @@ pub fn pkesk_for_recipient(
     let pkesk = if let Some(sub) = pubkey.public_subkeys.first() {
         PublicKeyEncryptedSessionKey::from_session_key_v3(&mut rng, &sk, sym, sub)
     } else {
-        PublicKeyEncryptedSessionKey::from_session_key_v3(&mut rng, &sk, sym, &pubkey)
+        PublicKeyEncryptedSessionKey::from_session_key_v3(&mut rng, &sk, sym, pubkey)
     }
     .map_err(|e| CryptoError::Pgp(e.to_string()))?;
-    let packet = frame_packet(
+    Ok(frame_packet(
         1,
         &pkesk
             .to_bytes()
             .map_err(|e| CryptoError::Pgp(e.to_string()))?,
-    );
-    Ok(B64.encode(&packet))
+    ))
 }
 
 /// OpenPGP new-format packet header + body.
@@ -240,4 +320,82 @@ fn decrypt_to_string(
         .map_err(|e| CryptoError::Pgp(e.to_string()))?;
     dec2.as_data_string()
         .map_err(|e| CryptoError::Pgp(e.to_string()))
+}
+
+fn decrypt_to_bytes(
+    bytes: &[u8],
+    pw: &Password,
+    skey: &SignedSecretKey,
+) -> Result<Vec<u8>, CryptoError> {
+    let m = Message::from_bytes(bytes).map_err(|e| CryptoError::Pgp(e.to_string()))?;
+    let mut dec = m
+        .decrypt(pw, skey)
+        .map_err(|e| CryptoError::Pgp(e.to_string()))?;
+    if dec.is_compressed() {
+        dec = dec
+            .decompress()
+            .map_err(|e| CryptoError::Pgp(e.to_string()))?;
+    }
+    dec.as_data_vec()
+        .map_err(|e| CryptoError::Pgp(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pgp::composed::{EncryptionCaps, KeyType, SecretKeyParamsBuilder, SubkeyParamsBuilder};
+    use pgp::crypto::ecc_curve::ECCCurve;
+
+    /// A keyring with one freshly generated key, shaped like a Proton address key
+    /// (EdDSA primary for signing, ECDH subkey for encryption).
+    fn keyring() -> Keyring {
+        let params = SecretKeyParamsBuilder::default()
+            .key_type(KeyType::Ed25519Legacy)
+            .can_certify(true)
+            .can_sign(true)
+            .primary_user_id("Test <test@example.org>".into())
+            .passphrase(None)
+            .subkey(
+                SubkeyParamsBuilder::default()
+                    .key_type(KeyType::ECDH(ECCCurve::Curve25519Legacy))
+                    .can_encrypt(EncryptionCaps::All)
+                    .passphrase(None)
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+            .unwrap();
+        let skey = params.generate(rand::thread_rng()).unwrap();
+        Keyring {
+            keys: vec![AddrKey {
+                skey,
+                pw: String::new(),
+            }],
+        }
+    }
+
+    #[test]
+    fn attachment_round_trip() {
+        let kr = keyring();
+        let data = b"%PDF-1.4 binary \x00\x01\xff".to_vec();
+        let sealed = kr.seal_attachment("r.pdf", &data).unwrap();
+        // Proton hands back the key packets base64-encoded and the data packet as bytes.
+        let back = kr
+            .decrypt_attachment(&B64.encode(&sealed.key_packets), &sealed.data_packet)
+            .unwrap();
+        assert_eq!(back, data);
+        assert_eq!(sealed.session_key.len(), 32);
+
+        let sig = DetachedSignature::from_bytes(&sealed.signature[..]).unwrap();
+        let public = kr.keys[0].skey.to_public_key();
+        sig.verify(&public, &data).unwrap();
+        assert!(sig.verify(&public, b"tampered").is_err());
+    }
+
+    #[test]
+    fn self_encrypted_text_decrypts() {
+        let kr = keyring();
+        let armored = kr.encrypt_to_self("hello draft").unwrap();
+        assert_eq!(kr.decrypt_body(&armored).unwrap(), "hello draft");
+    }
 }

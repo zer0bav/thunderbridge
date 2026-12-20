@@ -1,5 +1,6 @@
 //! ProtonMail API client and login flow.
 
+pub mod attachments;
 pub mod auth;
 pub mod client;
 pub mod crypto;

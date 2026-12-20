@@ -28,6 +28,58 @@ pub struct MessageAddress {
     pub name: String,
 }
 
+/// An attachment's metadata (the data itself is downloaded separately).
+#[derive(Debug, Deserialize, Clone, Default)]
+#[allow(dead_code)] // mirrors the API schema; not every field is consumed
+pub struct Attachment {
+    #[serde(rename = "ID", default)]
+    pub id: String,
+    #[serde(rename = "Name", default)]
+    pub name: String,
+    #[serde(rename = "Size", default)]
+    pub size: i64,
+    #[serde(rename = "MIMEType", default)]
+    pub mime_type: String,
+    /// The session key packets (base64) that, followed by the downloaded data packet,
+    /// make the encrypted attachment.
+    #[serde(rename = "KeyPackets", default)]
+    pub key_packets: String,
+    /// `attachment` or `inline`.
+    #[serde(rename = "Disposition", default)]
+    pub disposition: Option<String>,
+    /// The attachment part's original MIME headers (notably `content-id`).
+    #[serde(rename = "Headers", default)]
+    pub headers: Option<serde_json::Value>,
+}
+
+impl Attachment {
+    /// The Content-ID, without angle brackets.
+    pub fn content_id(&self) -> Option<String> {
+        let h = self.headers.as_ref()?.as_object()?;
+        let v = h
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-id"))?
+            .1;
+        let s = match v {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Array(a) => a.first()?.as_str()?.to_string(),
+            _ => return None,
+        };
+        let s = s
+            .trim()
+            .trim_start_matches('<')
+            .trim_end_matches('>')
+            .to_string();
+        (!s.is_empty()).then_some(s)
+    }
+
+    pub fn is_inline(&self) -> bool {
+        self.disposition
+            .as_deref()
+            .is_some_and(|d| d.eq_ignore_ascii_case("inline"))
+    }
+}
+
 /// Message (metadata in listings; `body` is also populated when fetched individually).
 #[derive(Debug, Deserialize, Clone, Default)]
 #[allow(dead_code)] // mirrors the API schema; not every field is consumed
@@ -79,6 +131,9 @@ pub struct Message {
     /// The Message-ID header of messages that came from outside Proton.
     #[serde(rename = "ExternalID", default)]
     pub external_id: Option<String>,
+    /// Present when the message is fetched individually.
+    #[serde(rename = "Attachments", default)]
+    pub attachments: Vec<Attachment>,
 }
 
 impl Message {
@@ -87,6 +142,7 @@ impl Message {
         Message {
             body: String::new(),
             header: String::new(),
+            attachments: Vec::new(),
             ..self.clone()
         }
     }
@@ -146,5 +202,25 @@ impl Client {
         }
         let _: serde_json::Value = self.put_json(path, &Req { ids }).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_id_forms() {
+        let a: Attachment = serde_json::from_str(
+            r#"{"ID":"a","Headers":{"content-id":"<img1@x>"},"Disposition":"inline"}"#,
+        )
+        .unwrap();
+        assert_eq!(a.content_id().as_deref(), Some("img1@x"));
+        assert!(a.is_inline());
+        let b: Attachment =
+            serde_json::from_str(r#"{"ID":"b","Headers":{"Content-ID":["<y>"]}}"#).unwrap();
+        assert_eq!(b.content_id().as_deref(), Some("y"));
+        let c: Attachment = serde_json::from_str(r#"{"ID":"c","Headers":[]}"#).unwrap();
+        assert_eq!(c.content_id(), None);
     }
 }
