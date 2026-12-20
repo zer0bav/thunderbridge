@@ -1,8 +1,8 @@
 //! Proton mail account layer: user, addresses, keys, key salts.
 //! (Message listing/decryption lives in a separate module.)
 
-use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
 use serde::Deserialize;
 
 use super::client::{ApiError, Client};
@@ -79,7 +79,10 @@ pub fn key_salts_from_value(v: &serde_json::Value) -> Result<Vec<KeySalt>, ApiEr
         #[serde(rename = "KeySalt")]
         key_salt: Option<String>,
     }
-    let arr = v.get("KeySalts").cloned().unwrap_or(serde_json::Value::Null);
+    let arr = v
+        .get("KeySalts")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
     let raws: Vec<Raw> = serde_json::from_value(arr).unwrap_or_default();
     let mut out = Vec::with_capacity(raws.len());
     for k in raws {
@@ -140,5 +143,4 @@ impl Client {
         let r: R = self.get_json("/addresses").await?;
         Ok(r.addresses)
     }
-
 }

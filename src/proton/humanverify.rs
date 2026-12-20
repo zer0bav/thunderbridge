@@ -9,10 +9,10 @@
 use std::io::{self, Write};
 use std::sync::Arc;
 
+use axum::Router;
 use axum::extract::State;
 use axum::routing::post;
-use axum::Router;
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{Mutex, oneshot};
 
 use super::client::{ApiError, Client, HumanVerification, HvHeaders};
 
@@ -20,10 +20,7 @@ use super::client::{ApiError, Client, HumanVerification, HvHeaders};
 pub const CAPTURE_PORT: u16 = 8722;
 
 /// Runs the appropriate HV flow for the offered methods and returns the retry headers.
-pub async fn resolve(
-    _client: &Client,
-    hv: &HumanVerification,
-) -> Result<HvHeaders, ApiError> {
+pub async fn resolve(_client: &Client, hv: &HumanVerification) -> Result<HvHeaders, ApiError> {
     println!("\n⚠  Proton requires human verification.");
     println!("   Offered methods: {:?}", hv.methods);
 
@@ -44,7 +41,11 @@ pub async fn resolve(
 fn code_flow(method: &str) -> Result<HvHeaders, ApiError> {
     println!(
         "   Proton sent a verification code to your account's {}.",
-        if method == "email" { "email address" } else { "phone number" }
+        if method == "email" {
+            "email address"
+        } else {
+            "phone number"
+        }
     );
     print!("   Enter the 6-digit code: ");
     io::stdout().flush().ok();

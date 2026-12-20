@@ -4,8 +4,8 @@
 
 use std::collections::HashMap;
 
-use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
 use serde::{Deserialize, Serialize};
 
 use super::client::{ApiError, Client};
@@ -117,7 +117,9 @@ impl Client {
         Ok(r.message.id)
     }
     async fn send_message(&self, id: &str, req: &SendReq) -> Result<(), ApiError> {
-        let _: serde_json::Value = self.post_json(&format!("/messages/{id}"), req, None).await?;
+        let _: serde_json::Value = self
+            .post_json(&format!("/messages/{id}"), req, None)
+            .await?;
         Ok(())
     }
 }
