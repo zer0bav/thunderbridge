@@ -70,6 +70,30 @@ pub struct Message {
     pub header: String,
     #[serde(rename = "LabelIDs", default)]
     pub label_ids: Vec<String>,
+    #[serde(rename = "IsReplied", default)]
+    pub is_replied: i32,
+    #[serde(rename = "IsRepliedAll", default)]
+    pub is_replied_all: i32,
+    #[serde(rename = "IsForwarded", default)]
+    pub is_forwarded: i32,
+    /// The Message-ID header of messages that came from outside Proton.
+    #[serde(rename = "ExternalID", default)]
+    pub external_id: Option<String>,
+}
+
+impl Message {
+    /// The message without its body and raw header, as listings and events carry it.
+    pub fn metadata(&self) -> Message {
+        Message {
+            body: String::new(),
+            header: String::new(),
+            ..self.clone()
+        }
+    }
+
+    pub fn has_label(&self, id: &str) -> bool {
+        self.label_ids.iter().any(|l| l == id)
+    }
 }
 
 impl Client {

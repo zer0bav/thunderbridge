@@ -83,6 +83,14 @@ impl UidStore {
         u
     }
 
+    /// Drops a message's UID in a folder (it left the folder). If it comes back, it gets
+    /// a new, higher UID, as IMAP requires for messages that appear in a mailbox.
+    pub fn forget(&mut self, label: &str, msg_id: &str) {
+        if let Some(f) = self.folders.get_mut(label) {
+            f.map.remove(msg_id);
+        }
+    }
+
     pub fn uidnext(&self, label: &str) -> u32 {
         self.folders.get(label).map(|f| f.next + 1).unwrap_or(1)
     }
@@ -120,6 +128,14 @@ mod tests {
         assert_ne!(s.uidvalidity("0"), s.uidvalidity("7"));
         assert_eq!(s.uidvalidity("0"), s.uidvalidity("0"));
         assert_ne!(s.uidvalidity("0"), 0);
+    }
+
+    #[test]
+    fn a_returning_message_gets_a_new_uid() {
+        let mut s = UidStore::in_memory();
+        assert_eq!(s.uid_for("0", "x"), 1);
+        s.forget("0", "x");
+        assert_eq!(s.uid_for("0", "x"), 2);
     }
 
     #[test]

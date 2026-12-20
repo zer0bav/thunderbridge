@@ -248,6 +248,40 @@ pub async fn send_mail(
     Ok(())
 }
 
+/// Saves a raw RFC 822 message as a Proton draft (what a mail client APPENDs to Drafts)
+/// and returns the draft's message ID.
+pub async fn save_draft(session: &Session, raw: &[u8]) -> anyhow::Result<String> {
+    let parsed = mail_parser::MessageParser::default()
+        .parse(raw)
+        .ok_or_else(|| anyhow::anyhow!("could not parse MIME"))?;
+    let (body, mime_type) = match (parsed.body_html(0), parsed.body_text(0)) {
+        (Some(h), _) => (h.into_owned(), "text/html"),
+        (None, Some(t)) => (t.into_owned(), "text/plain"),
+        (None, None) => (String::new(), "text/plain"),
+    };
+    let addr = session
+        .addresses
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("no sender address"))?;
+    let draft = CreateDraftReq {
+        message: DraftMessage {
+            subject: parsed.subject().unwrap_or("").to_string(),
+            sender: AddrRef {
+                address: addr.email.clone(),
+                name: addr.display_name.clone(),
+            },
+            to_list: header_addrs(parsed.to()),
+            cc_list: header_addrs(parsed.cc()),
+            bcc_list: header_addrs(parsed.bcc()),
+            body: session.keyring.encrypt_to_self(&body)?,
+            mime_type: mime_type.to_string(),
+            address_id: addr.id.clone(),
+            unread: 0,
+        },
+    };
+    Ok(session.client.create_draft(&draft).await?)
+}
+
 fn header_addrs(addr: Option<&mail_parser::Address>) -> Vec<AddrRef> {
     let Some(a) = addr else {
         return Vec::new();

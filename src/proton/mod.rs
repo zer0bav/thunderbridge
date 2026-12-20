@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod client;
 pub mod crypto;
+pub mod events;
 pub mod humanverify;
 pub mod mail;
 pub mod messages;

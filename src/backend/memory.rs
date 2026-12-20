@@ -5,7 +5,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::{Account, Backend, Folder, Message, MessageAddress, label, system_folders};
+use super::{
+    Account, Backend, Change, EventBatch, Folder, Message, MessageAddress, SentLog,
+    is_system_folder, label, system_folders,
+};
 
 /// The address the demo mailbox belongs to.
 pub const DEMO_ADDRESS: &str = "demo@thunderbridge.local";
@@ -23,6 +26,7 @@ impl MemoryBackend {
             account: Arc::new(MemoryAccount {
                 password: password.to_string(),
                 state: Mutex::new(State::default()),
+                sent: SentLog::default(),
             }),
         }
     }
@@ -73,11 +77,27 @@ struct State {
     next_id: u64,
     /// Message ID → message (with its label IDs).
     messages: HashMap<String, Message>,
+    /// Every change ever made; an event cursor is an index into it.
+    events: Vec<Change>,
+}
+
+impl State {
+    /// Applies `f` to each existing message in `ids` and logs the result as an event.
+    fn modify(&mut self, ids: &[String], mut f: impl FnMut(&mut Message)) {
+        for id in ids {
+            if let Some(m) = self.messages.get_mut(id) {
+                f(m);
+                let meta = m.metadata();
+                self.events.push(Change::Upsert(meta));
+            }
+        }
+    }
 }
 
 pub struct MemoryAccount {
     password: String,
     state: Mutex<State>,
+    sent: SentLog,
 }
 
 impl MemoryAccount {
@@ -99,8 +119,37 @@ impl MemoryAccount {
         }
         msg.size = (msg.header.len() + msg.body.len() + 4) as i64;
         let id = msg.id.clone();
+        st.events.push(Change::Upsert(msg.metadata()));
         st.messages.insert(id.clone(), msg);
         id
+    }
+
+    /// Deletes a message without going through IMAP (tests use it to simulate a change
+    /// made by another client).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn remove(&self, id: &str) {
+        let mut st = self.state.lock().unwrap();
+        if st.messages.remove(id).is_some() {
+            st.events.push(Change::Delete(id.to_string()));
+        }
+    }
+
+    /// The IDs of the messages carrying `label`, oldest first.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn ids_in(&self, label: &str) -> Vec<String> {
+        let st = self.state.lock().unwrap();
+        let mut v: Vec<&Message> = st
+            .messages
+            .values()
+            .filter(|m| m.has_label(label))
+            .collect();
+        v.sort_by(|a, b| a.time.cmp(&b.time).then_with(|| a.id.cmp(&b.id)));
+        v.into_iter().map(|m| m.id.clone()).collect()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn get(&self, id: &str) -> Option<Message> {
+        self.state.lock().unwrap().messages.get(id).cloned()
     }
 }
 
@@ -154,34 +203,81 @@ impl Account for MemoryAccount {
     }
 
     async fn set_read(&self, ids: &[String], read: bool) -> anyhow::Result<()> {
+        let unread = if read { 0 } else { 1 };
+        self.state
+            .lock()
+            .unwrap()
+            .modify(ids, |m| m.unread = unread);
+        Ok(())
+    }
+
+    async fn add_label(&self, ids: &[String], label: &str) -> anyhow::Result<()> {
+        let folder = is_system_folder(label);
+        self.state.lock().unwrap().modify(ids, |m| {
+            if folder {
+                m.label_ids.retain(|l| !is_system_folder(l));
+            }
+            if !m.has_label(label) {
+                m.label_ids.push(label.to_string());
+            }
+        });
+        Ok(())
+    }
+
+    async fn remove_label(&self, ids: &[String], label: &str) -> anyhow::Result<()> {
+        if label == label::ALL_MAIL {
+            anyhow::bail!("messages cannot leave All Mail");
+        }
+        self.state
+            .lock()
+            .unwrap()
+            .modify(ids, |m| m.label_ids.retain(|l| l != label));
+        Ok(())
+    }
+
+    async fn delete(&self, ids: &[String]) -> anyhow::Result<()> {
         let mut st = self.state.lock().unwrap();
         for id in ids {
-            if let Some(m) = st.messages.get_mut(id) {
-                m.unread = if read { 0 } else { 1 };
+            if st.messages.remove(id).is_some() {
+                st.events.push(Change::Delete(id.clone()));
             }
         }
         Ok(())
     }
 
+    async fn import(&self, label: &str, raw: &[u8], unread: bool) -> anyhow::Result<String> {
+        let mut msg = parse_raw(raw)?;
+        msg.unread = unread as i32;
+        Ok(self.insert(&[label], msg))
+    }
+
+    async fn latest_event(&self) -> anyhow::Result<String> {
+        Ok(self.state.lock().unwrap().events.len().to_string())
+    }
+
+    async fn events(&self, cursor: &str) -> anyhow::Result<EventBatch> {
+        let st = self.state.lock().unwrap();
+        let from: usize = cursor.parse().unwrap_or(st.events.len());
+        Ok(EventBatch {
+            cursor: st.events.len().to_string(),
+            changes: st.events.get(from..).unwrap_or_default().to_vec(),
+            refresh: from > st.events.len(),
+        })
+    }
+
+    fn poll_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(50)
+    }
+
+    fn sent_log(&self) -> &SentLog {
+        &self.sent
+    }
+
     async fn send(&self, raw: &[u8], rcpts: &[String]) -> anyhow::Result<()> {
-        let parsed = mail_parser::MessageParser::default()
-            .parse(raw)
-            .ok_or_else(|| anyhow::anyhow!("could not parse MIME"))?;
-        let header_end = find_header_end(raw);
-        let header = String::from_utf8_lossy(&raw[..header_end])
-            .trim_end()
-            .to_string();
-        let body = String::from_utf8_lossy(&raw[header_end..])
-            .trim_start_matches(['\r', '\n'])
-            .to_string();
         let msg = Message {
-            subject: parsed.subject().unwrap_or("").to_string(),
             sender: Some(addr("Demo User", DEMO_ADDRESS)),
             to_list: rcpts.iter().map(|r| addr("", r)).collect(),
-            header,
-            body,
-            mime_type: "text/plain".to_string(),
-            ..Default::default()
+            ..parse_raw(raw)?
         };
         self.insert(&[label::SENT], msg.clone());
         // Mail to yourself shows up in the Inbox, which makes the demo round-trip visible.
@@ -204,6 +300,40 @@ fn addr(name: &str, address: &str) -> MessageAddress {
         name: name.to_string(),
         address: address.to_string(),
     }
+}
+
+/// Splits a raw RFC 822 message into a [`Message`] (header kept verbatim).
+fn parse_raw(raw: &[u8]) -> anyhow::Result<Message> {
+    let parsed = mail_parser::MessageParser::default()
+        .parse(raw)
+        .ok_or_else(|| anyhow::anyhow!("could not parse MIME"))?;
+    let header_end = find_header_end(raw);
+    let header = String::from_utf8_lossy(&raw[..header_end])
+        .trim_end()
+        .to_string();
+    let body = String::from_utf8_lossy(&raw[header_end..])
+        .trim_start_matches(['\r', '\n'])
+        .to_string();
+    let list = |a: Option<&mail_parser::Address>| -> Vec<MessageAddress> {
+        a.map(|a| {
+            a.iter()
+                .map(|x| addr(x.name().unwrap_or(""), x.address().unwrap_or("")))
+                .collect()
+        })
+        .unwrap_or_default()
+    };
+    Ok(Message {
+        subject: parsed.subject().unwrap_or("").to_string(),
+        sender: list(parsed.from()).into_iter().next(),
+        to_list: list(parsed.to()),
+        cc_list: list(parsed.cc()),
+        time: parsed.date().map(|d| d.to_timestamp()).unwrap_or(0),
+        external_id: parsed.message_id().map(str::to_string),
+        header,
+        body,
+        mime_type: "text/plain".to_string(),
+        ..Default::default()
+    })
 }
 
 fn find_header_end(raw: &[u8]) -> usize {

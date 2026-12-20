@@ -10,7 +10,7 @@
   +-----------------------------+
   |         thunderbridge       |
   |                             |
-  |  imap.rs        smtp.rs     |   protocol front-ends
+  |  imap/          smtp.rs     |   protocol front-ends
   |     \             /         |
   |      backend/ (traits)      |   one shared backend per process
   |         |                   |
@@ -33,7 +33,7 @@
 | `backend/`        | The `Backend`/`Account` traits the IMAP and SMTP servers use. `backend/proton.rs` wraps one shared Proton session per process; `backend/memory.rs` is the in-memory mailbox behind `demo` and the tests. |
 | `session.rs`      | Opens a stored session: refresh access token, load key-salts, unlock the PGP keyring. Shared by the IMAP and SMTP servers. |
 | `store.rs`        | On-disk session store. Session data is serialized to JSON and sealed with XChaCha20-Poly1305; the random key is handed to the user as the *bridge password* and never stored. |
-| `imap.rs`         | Hand-written IMAP4rev1 server. Lists all folders, fetches every message in a folder, serves ENVELOPE/BODY (PGP-decrypted), keeps persistent UIDs, and reflects `\Seen` back to Proton. |
+| `imap/`           | Hand-written IMAP4rev1 server. `mod.rs` holds the server state (shared folder listings kept current from the backend's event stream, `\Deleted` marks, the event poller) and the commands; `proto.rs` the lexer, sequence sets, dates and modified UTF-7; `fetch.rs` FETCH items and sections; `mime.rs` BODYSTRUCTURE and `BODY[n]` parts; `search.rs` SEARCH. |
 | `smtp.rs`         | Minimal SMTP server. Accepts a message from the client, authenticates with the bridge password, and hands the raw MIME to the send pipeline. |
 | `uidmap.rs`       | Persistent Proton-message-ID to IMAP-UID mapping (per folder), so clients do not re-download messages across reconnects. |
 | `tls.rs`          | Self-signed certificate generation/loading and the `TlsAcceptor` used by the optional TLS listeners. |
@@ -48,6 +48,7 @@
 | `humanverify.rs`| Resolves the `9001` CAPTCHA / email / SMS challenge. For CAPTCHA it opens the verification page and receives the solved token from a userscript over a local port. |
 | `mail.rs`       | Account layer: current user, addresses, PGP key structures, key-salts. |
 | `messages.rs`   | Message listing and single-message fetch; read/unread marking. |
+| `events.rs`     | Label/unlabel, delete, import (APPEND) and the event stream. All of these endpoint paths are in its `path` module. |
 | `crypto.rs`     | PGP with `rpgp`: unlocks the keyring (user key via bcrypt-derived passphrase, address keys via the encrypted token), decrypts incoming bodies, and builds encrypted+signed bodies for sending. |
 | `send.rs`       | Outbound pipeline: parse the client MIME, create a Proton draft, and build one send package per recipient (encrypted PKESK for Proton recipients, cleartext session key for external recipients). |
 
@@ -69,7 +70,19 @@
 
 - **Persistent UIDs.** IMAP requires stable UIDs. Proton message IDs are strings, so a
   per-folder map assigns increasing integer UIDs and persists them, keeping clients from
-  re-downloading on every reconnect.
+  re-downloading on every reconnect. A message that leaves a folder and comes back gets
+  a new, higher UID, as IMAP requires.
+
+- **Event stream.** After the first LOGIN one task polls Proton's event stream and applies
+  each change to every cached folder listing, then wakes the connections. A connection
+  tells its client at the next command or right away during IDLE (`EXISTS`, `EXPUNGE`,
+  `FETCH FLAGS`). While polling works, listings never expire; if it fails, they fall back
+  to reloading after `listing_ttl`.
+
+- **Folders and labels.** A Proton folder is exclusive (adding a folder label moves the
+  message), a label is not. So MOVE into a folder only adds the destination, MOVE out of a
+  label also removes the source label, and EXPUNGE removes a label, moves to Trash or
+  deletes for good, depending on where the message is.
 
 
 ## Testing

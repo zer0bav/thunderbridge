@@ -43,6 +43,11 @@ impl Client {
         self.writer.write_all(b"\r\n").await.unwrap();
     }
 
+    /// Sends bytes as they are (a literal), without a line ending.
+    pub async fn writer_raw(&mut self, b: &[u8]) {
+        self.writer.write_all(b).await.unwrap();
+    }
+
     /// Sends an IMAP command and returns every line up to and including the tagged reply.
     pub async fn cmd(&mut self, line: &str) -> Vec<String> {
         let tag = line.split(' ').next().unwrap().to_string();

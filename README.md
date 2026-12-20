@@ -73,8 +73,8 @@ to watch it arrive.
 | Language                           | Rust              | Go + Qt                  | Go        |
 | Local PGP, no plaintext on disk    | ✅                | ✅                       | ✅        |
 | Headless / CLI only                | ✅                | CLI mode                 | ✅        |
-| IDLE push for new mail             | 🚧 planned        | ✅                       | ✅        |
-| Move / delete / star sync          | 🚧 planned        | ✅                       | ✅        |
+| IDLE push for new mail             | ✅                | ✅                       | ✅        |
+| Move / delete / star sync          | ✅                | ✅                       | ✅        |
 | CardDAV contacts                   | ❌                | ❌                       | ✅        |
 | Official support from Proton       | ❌                | ✅                       | ❌        |
 
@@ -95,10 +95,10 @@ wall, and at people who want a small, auditable Rust codebase.
 | Self-signed TLS ports; one-step Thunderbird trust           | ✅ |
 | `demo` mode: try any mail client without a Proton account   | ✅ |
 | systemd user service                                        | ✅ |
-| Real IDLE push for new mail                                 | 🚧 |
-| Delete (EXPUNGE), MOVE/COPY, `\Flagged` ↔ Starred           | 🚧 |
-| APPEND (Drafts, no duplicate Sent copies)                   | 🚧 |
-| Server-side SEARCH                                          | 🚧 |
+| Real IDLE push for new mail                                 | ✅ |
+| Delete (EXPUNGE), MOVE/COPY, `\Flagged` ↔ Starred           | ✅ |
+| APPEND (Drafts, no duplicate Sent copies)                   | ✅ |
+| Server-side SEARCH                                          | ✅ |
 | macOS and Windows (service + certificate trust)             | 🚧 |
 | Prebuilt binaries, AUR, Docker, crates.io                   | 🚧 |
 
@@ -173,9 +173,9 @@ To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 ## Roadmap
 
-- [ ] Real IDLE push and incremental sync through Proton's event stream
-- [ ] EXPUNGE, MOVE/COPY, `\Flagged` ↔ Starred, APPEND
-- [ ] Server-side SEARCH
+- [x] Real IDLE push and incremental sync through Proton's event stream
+- [x] EXPUNGE, MOVE/COPY, `\Flagged` ↔ Starred, APPEND
+- [x] Server-side SEARCH
 - [x] A `demo` mode with a fake mailbox, for trying the bridge without an account
 - [ ] macOS (launchd, Keychain) and Windows (Task Scheduler, cert store) support
 - [ ] Prebuilt binaries, Homebrew, AUR, Docker image, `cargo install`

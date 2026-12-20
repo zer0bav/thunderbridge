@@ -12,7 +12,8 @@ pub mod memory;
 pub mod proton;
 
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub use crate::proton::messages::{Message, MessageAddress, label};
 
@@ -25,6 +26,9 @@ pub struct Folder {
     pub label: String,
     /// RFC 6154 SPECIAL-USE attribute (e.g. "\\All"), empty for plain folders.
     pub attr: String,
+    /// A folder (a message sits in exactly one) rather than a label (a message carries
+    /// any number). Adding a folder label moves a message out of its current folder.
+    pub exclusive: bool,
 }
 
 /// Proton system folders: display name, label ID, RFC 6154 SPECIAL-USE attribute.
@@ -49,8 +53,96 @@ pub fn system_folders() -> Vec<Folder> {
             name: n.to_string(),
             label: l.to_string(),
             attr: a.to_string(),
+            exclusive: is_system_folder(l),
         })
         .collect()
+}
+
+/// Whether a system label ID is a folder. Starred and All Mail are not: Starred is a
+/// label, All Mail is a view over every message.
+pub fn is_system_folder(id: &str) -> bool {
+    matches!(
+        id,
+        label::INBOX
+            | label::ALL_DRAFTS
+            | label::ALL_SENT
+            | label::TRASH
+            | label::SPAM
+            | label::ARCHIVE
+            | label::SENT
+            | label::DRAFTS
+    )
+}
+
+/// One change to the mailbox, from the backend's event stream.
+// Changes are short-lived and mostly upserts, so boxing the message would only add
+// allocations.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug)]
+pub enum Change {
+    /// A message was created or its metadata (flags, labels) changed. Carries the full
+    /// metadata, without the body.
+    Upsert(Message),
+    /// A message was deleted for good.
+    Delete(String),
+}
+
+/// What one poll of the event stream returned.
+#[derive(Debug, Default)]
+pub struct EventBatch {
+    /// The cursor to poll from next time.
+    pub cursor: String,
+    pub changes: Vec<Change>,
+    /// The backend lost track: every cached listing must be reloaded.
+    pub refresh: bool,
+}
+
+/// Messages sent through SMTP in the last few minutes, so the copy a mail client then
+/// APPENDs to Sent is not stored twice (the backend already keeps a Sent copy).
+#[derive(Default)]
+pub struct SentLog(Mutex<Vec<(String, Instant)>>);
+
+impl SentLog {
+    const WINDOW: Duration = Duration::from_secs(15 * 60);
+
+    /// Records a sent message by its [`sent_key`].
+    pub fn record(&self, key: String) {
+        let mut v = self.0.lock().unwrap();
+        v.retain(|(_, at)| at.elapsed() < Self::WINDOW);
+        v.push((key, Instant::now()));
+    }
+
+    /// Whether a message with this key was sent recently. A match is consumed.
+    pub fn take(&self, key: &str) -> bool {
+        let mut v = self.0.lock().unwrap();
+        v.retain(|(_, at)| at.elapsed() < Self::WINDOW);
+        match v.iter().position(|(k, _)| k == key) {
+            Some(i) => {
+                v.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// Identifies a raw RFC 822 message across SMTP and APPEND: its Message-ID, or the
+/// subject and recipients when it has none.
+pub fn sent_key(raw: &[u8]) -> Option<String> {
+    let m = mail_parser::MessageParser::default().parse_headers(raw)?;
+    if let Some(id) = m.message_id() {
+        return Some(format!("id:{id}"));
+    }
+    let to = m
+        .to()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.address())
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default();
+    Some(format!("st:{}|{to}", m.subject().unwrap_or("")))
 }
 
 /// Turns client credentials into an authenticated [`Account`].
@@ -98,4 +190,43 @@ pub trait Account: Send + Sync + 'static {
     /// Sends a raw RFC 822 message to the SMTP envelope recipients.
     fn send(&self, raw: &[u8], rcpts: &[String])
     -> impl Future<Output = anyhow::Result<()>> + Send;
+
+    /// Adds a label to messages. Adding a folder label moves the messages into it.
+    fn add_label(
+        &self,
+        ids: &[String],
+        label: &str,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send;
+
+    /// Removes a label from messages.
+    fn remove_label(
+        &self,
+        ids: &[String],
+        label: &str,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send;
+
+    /// Deletes messages for good.
+    fn delete(&self, ids: &[String]) -> impl Future<Output = anyhow::Result<()>> + Send;
+
+    /// Stores a raw RFC 822 message in a folder and returns its ID.
+    fn import(
+        &self,
+        label: &str,
+        raw: &[u8],
+        unread: bool,
+    ) -> impl Future<Output = anyhow::Result<String>> + Send;
+
+    /// The current position of the event stream, to start polling from.
+    fn latest_event(&self) -> impl Future<Output = anyhow::Result<String>> + Send;
+
+    /// The changes since `cursor`.
+    fn events(&self, cursor: &str) -> impl Future<Output = anyhow::Result<EventBatch>> + Send;
+
+    /// How often to poll the event stream.
+    fn poll_interval(&self) -> Duration {
+        Duration::from_secs(20)
+    }
+
+    /// Recently sent messages (see [`SentLog`]).
+    fn sent_log(&self) -> &SentLog;
 }
