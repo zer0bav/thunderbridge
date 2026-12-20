@@ -113,9 +113,11 @@ mod tests {
             panic!()
         };
         assert_eq!(args[1], "gui/501");
+        // Compared as paths: `join` uses `\` on Windows, where this test runs too.
         assert_eq!(
-            args[2],
-            "/Users/a/Library/LaunchAgents/io.github.zer0bav.thunderbridge.plist"
+            Path::new(&args[2]),
+            Path::new("/Users/a")
+                .join("Library/LaunchAgents/io.github.zer0bav.thunderbridge.plist")
         );
     }
 
